@@ -19,7 +19,7 @@ WORKFLOW = "B24 → NotebookLM Sync"
 WORKFLOW_PATH = ".github/workflows/sync.yml"
 CHAT_ID = "chat37500"
 FAILED = {"failure", "timed_out", "cancelled"}
-PHASES = {"обмен", "подготовка", "после обмена", "тест"}
+PHASES = {"обмен", "подготовка", "после обмена", "тест", "восстановлен"}
 
 
 def classify_sync(jobs: list[dict]) -> str | None:
@@ -74,6 +74,62 @@ def fetch_attempt_jobs(run_id: int, attempt: int, token: str) -> list[dict]:
     return jobs
 
 
+def github_get(path: str, token: str) -> dict:
+    req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/{path}", headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+        "User-Agent": "b24-notebooklm-alert"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def actual_sync(jobs: list[dict]) -> dict | None:
+    job = next((j for j in jobs if j.get("name") == "sync"), None)
+    if job and any(s.get("conclusion") not in (None, "skipped")
+                   for s in job.get("steps", [])):
+        return job
+    return None
+
+
+def recovered(run_id: int, attempt: int, token: str, *, historical: bool = False) -> bool:
+    current = actual_sync(fetch_attempt_jobs(run_id, attempt, token))
+    if (not current or current.get("conclusion") != "success"
+            or not any(s.get("name") == "Run connector" and s.get("conclusion") == "success"
+                       for s in current.get("steps", []))):
+        return False
+    start, end = current.get("started_at"), current.get("completed_at")
+    if not start or not end:
+        return False
+    data = github_get("actions/workflows/sync.yml/runs?branch=main&per_page=100", token)
+    runs = data["workflow_runs"]
+    if not any(r["id"] == run_id for r in runs):
+        return False
+    previous = None
+    for run in sorted(runs, key=lambda r: r["run_started_at"], reverse=True):
+        if (run.get("head_repository", {}).get("full_name") != REPO
+                or run.get("path") != WORKFLOW_PATH):
+            continue
+        if run["run_attempt"] > 10:
+            return False
+        for number in range(run["run_attempt"], 0, -1):
+            if run["id"] == run_id and number == attempt:
+                continue
+            job = actual_sync(fetch_attempt_jobs(run["id"], number, token))
+            if not job:
+                continue
+            other_start, other_end = job.get("started_at"), job.get("completed_at")
+            if not other_start:
+                return False
+            if other_start >= end:
+                if historical:
+                    continue
+                return False  # delayed alert must not supersede a newer sync
+            if not other_end or other_end > start:
+                return False  # overlapping or incomplete: cannot claim recovery
+            if previous is None or other_start > previous["started_at"]:
+                previous = job
+    return previous is not None and classify_sync([previous]) is not None
+
+
 def write_output(send: bool, phase: str = "") -> None:
     path = Path(os.environ["GITHUB_OUTPUT"])
     with path.open("a", encoding="utf-8") as out:
@@ -88,15 +144,29 @@ def classify() -> None:
         write_output(False)
         return
     if env["ALERT_EVENT"] == "workflow_dispatch":
-        write_output(True, "тест")
+        replay = env.get("ALERT_REPLAY_RUN_ID", "")
+        if replay:
+            run_id = positive_int(replay)
+            run = github_get(f"actions/runs/{run_id}", env["GITHUB_TOKEN"])
+            if (run.get("head_repository", {}).get("full_name") != REPO
+                    or run.get("head_branch") != "main" or run.get("path") != WORKFLOW_PATH
+                    or run.get("status") != "completed" or run.get("conclusion") != "success"):
+                raise ValueError("replay must be a completed successful production sync")
+            write_output(recovered(run_id, run["run_attempt"], env["GITHUB_TOKEN"], historical=True), "восстановлен")
+            with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
+                out.write(f"run_id={run_id}\nattempt={run['run_attempt']}\n")
+        else:
+            write_output(True, "тест")
         return
-    if env.get("ALERT_RUN_CONCLUSION") not in FAILED:
+    if env.get("ALERT_RUN_CONCLUSION") not in FAILED | {"success"}:
         write_output(False)
         return
     run_id = positive_int(env.get("ALERT_RUN_ID", ""))
     attempt = positive_int(env.get("ALERT_RUN_ATTEMPT", ""))
-    jobs = fetch_attempt_jobs(run_id, attempt, env["GITHUB_TOKEN"])
-    phase = classify_sync(jobs)
+    if env["ALERT_RUN_CONCLUSION"] == "success":
+        phase = "восстановлен" if recovered(run_id, attempt, env["GITHUB_TOKEN"]) else None
+    else:
+        phase = classify_sync(fetch_attempt_jobs(run_id, attempt, env["GITHUB_TOKEN"]))
     write_output(phase is not None, phase or "")
 
 
@@ -104,15 +174,19 @@ def message_text(phase: str, run_id: int, attempt: int, test: bool) -> str:
     if phase not in PHASES:
         raise ValueError("invalid alert phase")
     now = datetime.now(timezone(timedelta(hours=10))).strftime("%d.%m.%Y %H:%M")
-    if test:
+    if test and phase == "восстановлен":
+        heading = "🧪 Тест восстановления по историческому прогону Б24 → NotebookLM"
+    elif test:
         heading = "🧪 Тест уведомлений Б24 → NotebookLM"
+    elif phase == "восстановлен":
+        heading = "✅ Обмен Б24 → NotebookLM восстановлен после ошибки"
     elif phase == "обмен":
         heading = "❌ Ошибка обмена Б24 → NotebookLM"
     elif phase == "подготовка":
         heading = "❌ Обмен Б24 → NotebookLM не стартовал"
     else:
         heading = "❌ Ошибка после обмена Б24 → NotebookLM (очередь дайджестов)"
-    link = f"https://github.com/{REPO}/actions/runs/{run_id}"
+    link = f"https://github.com/{REPO}/actions/runs/{run_id}/attempts/{attempt}"
     return (f"{heading}\nВремя: {now} (Владивосток)\n"
             f"Прогон: [URL={link}]#{run_id}[/URL], попытка {attempt}. "
             "Подробности — по ссылке в GitHub.")

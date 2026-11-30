@@ -5,6 +5,11 @@ on:
     workflows: ["B24 → NotebookLM Sync"]
     types: [completed]
   workflow_dispatch:
+    inputs:
+      recovery_run_id:
+        description: 'Historical successful sync ID for recovery test (optional)'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -19,8 +24,7 @@ jobs:
        github.event.workflow_run.head_repository.full_name == 'Prise4you/b24-connector' &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.name == 'B24 → NotebookLM Sync' &&
-       github.event.workflow_run.path == '.github/workflows/sync.yml' &&
-       github.event.workflow_run.conclusion != 'success') ||
+       github.event.workflow_run.path == '.github/workflows/sync.yml') ||
       (github.event_name == 'workflow_dispatch' &&
        github.repository == 'Prise4you/b24-connector' &&
        github.ref == 'refs/heads/main')
@@ -43,6 +47,7 @@ jobs:
         id: classify
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          ALERT_REPLAY_RUN_ID: ${{ inputs.recovery_run_id }}
           ALERT_EVENT: ${{ github.event_name }}
           ALERT_RUN_ID: ${{ github.event.workflow_run.id || github.run_id }}
           ALERT_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt || github.run_attempt }}
@@ -60,8 +65,8 @@ jobs:
           B24_NLM_ALERT_WEBHOOK: ${{ secrets.B24_NLM_ALERT_WEBHOOK }}
           ALERT_PHASE: ${{ steps.classify.outputs.phase }}
           ALERT_EVENT: ${{ github.event_name }}
-          ALERT_RUN_ID: ${{ github.event.workflow_run.id || github.run_id }}
-          ALERT_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt || github.run_attempt }}
+          ALERT_RUN_ID: ${{ steps.classify.outputs.run_id || github.event.workflow_run.id || github.run_id }}
+          ALERT_RUN_ATTEMPT: ${{ steps.classify.outputs.attempt || github.event.workflow_run.run_attempt || github.run_attempt }}
           ALERT_SOURCE_REPO: ${{ github.event.workflow_run.repository.full_name }}
           ALERT_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
           ALERT_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}

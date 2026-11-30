@@ -17,6 +17,58 @@ def sync_job(conclusion, connector=None, extra=None):
 
 
 class AlertTest(unittest.TestCase):
+    def recovery_history(self, prior="failure", overlap=False, attempt=1,
+                         newer=False, historical=False):
+        current = sync_job("success", "success")[0]
+        current.update(started_at="2026-11-25T00:00:00Z", completed_at="2026-11-25T02:00:00Z")
+        previous = sync_job(prior, prior)[0]
+        previous.update(started_at="2026-11-24T00:00:00Z", completed_at=(
+            "2026-11-25T01:00:00Z" if overlap else "2026-11-24T02:00:00Z"))
+        if newer:
+            previous.update(started_at="2026-11-26T00:00:00Z", completed_at="2026-11-26T02:00:00Z")
+        runs = [{"id": i, "run_attempt": a, "run_started_at": j["started_at"],
+                 "head_repository": {"full_name": alert.REPO}, "path": alert.WORKFLOW_PATH}
+                for i, a, j in [(2, attempt, current), (1, 1, previous)]]
+        def jobs(run_id, number, token):
+            return [current if run_id == 2 and number == attempt else previous]
+        with patch.object(alert, "github_get", return_value={"workflow_runs": runs}), \
+             patch.object(alert, "fetch_attempt_jobs", side_effect=jobs):
+            return alert.recovered(2, attempt, "fake", historical=historical)
+
+    def test_recovery_only_on_failure_to_success(self):
+        self.assertTrue(self.recovery_history())
+        self.assertFalse(self.recovery_history(prior="success"))
+        self.assertFalse(self.recovery_history(overlap=True))
+        self.assertTrue(self.recovery_history(attempt=2))
+        self.assertFalse(self.recovery_history(newer=True))
+
+    def test_recovery_requires_real_success_and_history(self):
+        with patch.object(alert, "fetch_attempt_jobs", return_value=sync_job("failure", "failure")):
+            self.assertFalse(alert.recovered(2, 1, "fake"))
+        with patch.object(alert, "fetch_attempt_jobs", return_value=[{"name": "ask"}]):
+            self.assertFalse(alert.recovered(2, 1, "fake"))
+        self.assertIn("✅", alert.message_text("восстановлен", 2, 1, False))
+        self.assertIn("историческому", alert.message_text("восстановлен", 2, 1, True))
+
+    def test_manual_replay_uses_validated_historical_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            env = {"ALERT_EVENT": "workflow_dispatch", "GITHUB_REPOSITORY": alert.REPO,
+                   "GITHUB_REF": "refs/heads/main", "ALERT_REPLAY_RUN_ID": "123",
+                   "GITHUB_TOKEN": "fake", "GITHUB_OUTPUT": str(output)}
+            run = {"head_repository": {"full_name": alert.REPO}, "head_branch": "main",
+                   "path": alert.WORKFLOW_PATH, "status": "completed",
+                   "conclusion": "success", "run_attempt": 2}
+            with patch.dict("os.environ", env, clear=True), \
+                 patch.object(alert, "github_get", return_value=run), \
+                 patch.object(alert, "recovered", return_value=True) as check:
+                alert.classify()
+                check.assert_called_once_with(123, 2, "fake", historical=True)
+                run["head_branch"] = "untrusted"
+                with self.assertRaises(ValueError):
+                    alert.classify()
+            self.assertIn("run_id=123\nattempt=2", output.read_text(encoding="utf-8"))
+
     def test_classifies_exchange_setup_and_late_failure(self):
         self.assertEqual(alert.classify_sync(sync_job("failure", "failure")), "обмен")
         self.assertEqual(alert.classify_sync(sync_job("cancelled", "cancelled")), "обмен")
