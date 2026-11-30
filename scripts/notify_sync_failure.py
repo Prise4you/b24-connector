@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -104,6 +105,13 @@ def recovered(run_id: int, attempt: int, token: str, *, historical: bool = False
     if not any(r["id"] == run_id for r in runs):
         return False
     previous = None
+    attempts = [(r["id"], n) for r in runs if r.get("head_repository", {}).get("full_name") == REPO
+                and r.get("path") == WORKFLOW_PATH
+                for n in range(1, min(r["run_attempt"], 10) + 1)
+                if (r["id"], n) != (run_id, attempt)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        fetched = dict(zip(attempts, pool.map(
+            lambda key: fetch_attempt_jobs(key[0], key[1], token), attempts)))
     for run in sorted(runs, key=lambda r: r["run_started_at"], reverse=True):
         if (run.get("head_repository", {}).get("full_name") != REPO
                 or run.get("path") != WORKFLOW_PATH):
@@ -113,7 +121,7 @@ def recovered(run_id: int, attempt: int, token: str, *, historical: bool = False
         for number in range(run["run_attempt"], 0, -1):
             if run["id"] == run_id and number == attempt:
                 continue
-            job = actual_sync(fetch_attempt_jobs(run["id"], number, token))
+            job = actual_sync(fetched[(run["id"], number)])
             if not job:
                 continue
             other_start, other_end = job.get("started_at"), job.get("completed_at")
