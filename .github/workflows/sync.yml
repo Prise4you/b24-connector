@@ -1,5 +1,8 @@
 name: B24 → NotebookLM Sync
 
+env:
+  PYTHONUNBUFFERED: '1'
+
 on:
   # Вызов из webhook.php при событии в Б24 + ручная полная инвентаризация
   # NotebookLM-аккаунта из админки (кнопка «Сканировать аккаунт») + ручной
