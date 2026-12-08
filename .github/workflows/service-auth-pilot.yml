@@ -1,0 +1,47 @@
+name: NotebookLM service account pilot
+
+on:
+  push:
+    branches: [pilot/service-auth-20261208]
+    paths: [.github/workflows/service-auth-pilot.yml]
+
+permissions: {}
+
+jobs:
+  read_pilot_notebook:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: b24-nlm-service-pilot
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned NotebookLM client
+        run: python -m pip install 'notebooklm-py[headless]==0.8.6'
+
+      - name: Mint service session and read pilot notebook
+        env:
+          MASTER_TOKEN: ${{ secrets.NOTEBOOKLM_MASTER_TOKEN_JSON }}
+          EXPECTED_ACCOUNT_EMAIL: ${{ secrets.EXPECTED_ACCOUNT_EMAIL }}
+          PILOT_NOTEBOOK_ID: ${{ secrets.PILOT_NOTEBOOK_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MASTER_TOKEN" ] || [ -z "$EXPECTED_ACCOUNT_EMAIL" ] || [ -z "$PILOT_NOTEBOOK_ID" ]; then
+            echo 'Missing pilot configuration' >&2
+            exit 1
+          fi
+          pilot_home="$(mktemp -d "$RUNNER_TEMP/nlm-pilot.XXXXXX")"
+          trap 'rm -rf -- "$pilot_home"' EXIT
+          export HOME="$pilot_home"
+          install -d -m 700 "$HOME/.notebooklm/profiles/default"
+          umask 077
+          printf '%s' "$MASTER_TOKEN" > "$HOME/.notebooklm/profiles/default/master_token.json"
+          unset MASTER_TOKEN
+          if ! notebooklm login --master-token-refresh >/dev/null 2>&1; then
+            echo 'NotebookLM session mint failed' >&2
+            exit 1
+          fi
+          notebooklm auth check --test --passive --json 2>/dev/null | python -c 'import json,os,sys; d=json.load(sys.stdin); ok=d.get("status")=="ok" and (d.get("checks") or {}).get("token_fetch") is True and (d.get("account") or {}).get("email")==os.environ["EXPECTED_ACCOUNT_EMAIL"]; print("NotebookLM authentication OK") if ok else sys.exit("Pilot authentication failed")'
+          notebooklm source list -n "$PILOT_NOTEBOOK_ID" --json 2>/dev/null | python -c 'import json,os,sys; d=json.load(sys.stdin); ok=d.get("notebook_id")==os.environ["PILOT_NOTEBOOK_ID"] and isinstance(d.get("sources"),list) and len(d["sources"])==7; print("Pilot sources: 7") if ok else sys.exit("Pilot source readback failed")'
