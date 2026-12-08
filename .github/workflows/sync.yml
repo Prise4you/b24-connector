@@ -37,6 +37,11 @@ on:
 
   # Ручной запуск через интерфейс GitHub (только job sync — см. его if:)
   workflow_dispatch:
+    inputs:
+      group_id:
+        description: 'Optional single B24 group for a scoped sync'
+        required: false
+        type: string
 
 # КРИТИЧНО: сессию NotebookLM (NLM_STORAGE_STATE) может использовать только
 # ОДИН процесс одновременно — Google инвалидирует её при параллельном
@@ -81,14 +86,28 @@ jobs:
       (github.event_name == 'repository_dispatch' && github.event.action == 'sync_trigger') ||
       github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    environment: ${{ github.ref_name == 'main' && 'b24-nlm-service' || 'b24-nlm-service-pilot' }}
     timeout-minutes: 300
     concurrency:
-      group: nlm-session
+      group: ${{ github.ref_name == 'main' && 'nlm-session' || 'nlm-service-pilot' }}
       cancel-in-progress: false
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Validate pilot scope
+        if: ${{ github.ref_name != 'main' }}
+        env:
+          GROUP_ID: ${{ inputs.group_id }}
+          NLM_AUTH_MODE: ${{ vars.NLM_AUTH_MODE }}
+          PILOT_NOTEBOOK_ID: ${{ secrets.PILOT_NOTEBOOK_ID }}
+          CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
+        run: |
+          test "$GROUP_ID" = '624' || { echo 'Pilot requires group 624' >&2; exit 1; }
+          test "$NLM_AUTH_MODE" = 'master' || { echo 'Pilot requires master mode' >&2; exit 1; }
+          test -n "$PILOT_NOTEBOOK_ID" || { echo 'Missing pilot notebook ID' >&2; exit 1; }
+          test -n "$CONNECTOR_TOKEN" || { echo 'Missing connector token' >&2; exit 1; }
 
       - name: Python 3.11
         uses: actions/setup-python@v5
@@ -105,21 +124,47 @@ jobs:
       # живой копии на хостинге). Коннектор дальше сам предпочтёт живую копию
       # с --nlm-session-url, если она есть, и сохранит ротированную обратно.
       - name: Restore NotebookLM session (seed)
+        if: ${{ vars.NLM_AUTH_MODE != 'master' }}
         run: |
           mkdir -p ~/.notebooklm/profiles/default
           echo "${{ secrets.NLM_STORAGE_STATE }}" | base64 -d \
             > ~/.notebooklm/profiles/default/storage_state.json
 
+      - name: Mint NotebookLM service session
+        if: ${{ vars.NLM_AUTH_MODE == 'master' }}
+        env:
+          NLM_MASTER_TOKEN: ${{ secrets.NOTEBOOKLM_MASTER_TOKEN_JSON }}
+        run: |
+          set -euo pipefail
+          test -n "$NLM_MASTER_TOKEN" || { echo 'Missing NotebookLM master token' >&2; exit 1; }
+          install -d -m 700 "$HOME/.notebooklm/profiles/default"
+          umask 077
+          printf '%s' "$NLM_MASTER_TOKEN" > "$HOME/.notebooklm/profiles/default/master_token.json"
+          unset NLM_MASTER_TOKEN
+          notebooklm login --master-token-refresh >/dev/null 2>&1 || { echo 'NotebookLM session mint failed' >&2; exit 1; }
+          notebooklm auth check --test --passive >/dev/null 2>&1 || { echo 'NotebookLM authentication failed' >&2; exit 1; }
+
       - name: Run connector
         env:
           NLM_BIN: notebooklm
+          NLM_AUTH_MODE: ${{ vars.NLM_AUTH_MODE || 'legacy' }}
           CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
+          GROUP_ID: ${{ inputs.group_id }}
+          NLM_PILOT_NOTEBOOK_ID: ${{ github.ref_name != 'main' && secrets.PILOT_NOTEBOOK_ID || '' }}
+          NLM_PILOT_REQUIRED: ${{ github.ref_name != 'main' && '1' || '0' }}
         run: |
+          GROUP_ARGS=()
+          STATUS_ARGS=(--status-url https://anitconf.ru/ntlm/api/status.php)
+          if [ -n "$GROUP_ID" ]; then
+            [[ "$GROUP_ID" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid group ID' >&2; exit 1; }
+            GROUP_ARGS=(--group "$GROUP_ID")
+            STATUS_ARGS=()
+          fi
           python connector.py \
             --config-url https://anitconf.ru/ntlm/api/config.php \
-            --status-url https://anitconf.ru/ntlm/api/status.php \
             --nlm-session-url https://anitconf.ru/ntlm/api/nlm_session.php \
-            --connector-token "$CONNECTOR_TOKEN"
+            --connector-token "$CONNECTOR_TOKEN" \
+            "${STATUS_ARGS[@]}" "${GROUP_ARGS[@]}"
 
       # Подстраховка для автотриггера дайджеста (config.php при включении
       # digest.enabled): мгновенный digest_trigger dispatch иногда молча
@@ -135,6 +180,7 @@ jobs:
       # запушенного проекта не вредит: affine_digest_push.mjs идемпотентен
       # (Обзор создаётся один раз, Журнал/<Месяц> — create-or-replace).
       - name: Check digest queue
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.group_id == '' }}
         id: check_queue
         env:
           CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
@@ -169,6 +215,7 @@ jobs:
         if: steps.check_queue.outputs.has_queue == 'true'
         env:
           NLM_BIN: notebooklm
+          NLM_AUTH_MODE: ${{ vars.NLM_AUTH_MODE || 'legacy' }}
           CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
           AFFINE_BASE_URL: https://know.anitconf.ru
           AFFINE_WORKSPACE_ID: 87ff733f-41dd-4559-95ed-15989bcc772b
@@ -201,9 +248,10 @@ jobs:
   full_inventory:
     if: github.event_name == 'repository_dispatch' && github.event.action == 'full_inventory_trigger'
     runs-on: ubuntu-latest
+    environment: ${{ github.ref_name == 'main' && 'b24-nlm-service' || 'b24-nlm-service-pilot' }}
     timeout-minutes: 15
     concurrency:
-      group: nlm-session
+      group: ${{ github.ref_name == 'main' && 'nlm-session' || 'nlm-service-pilot' }}
       cancel-in-progress: false
 
     steps:
@@ -222,14 +270,30 @@ jobs:
           playwright install chromium --with-deps
 
       - name: Restore NotebookLM session (seed)
+        if: ${{ vars.NLM_AUTH_MODE != 'master' }}
         run: |
           mkdir -p ~/.notebooklm/profiles/default
           echo "${{ secrets.NLM_STORAGE_STATE }}" | base64 -d \
             > ~/.notebooklm/profiles/default/storage_state.json
 
+      - name: Mint NotebookLM service session
+        if: ${{ vars.NLM_AUTH_MODE == 'master' }}
+        env:
+          NLM_MASTER_TOKEN: ${{ secrets.NOTEBOOKLM_MASTER_TOKEN_JSON }}
+        run: |
+          set -euo pipefail
+          test -n "$NLM_MASTER_TOKEN" || { echo 'Missing NotebookLM master token' >&2; exit 1; }
+          install -d -m 700 "$HOME/.notebooklm/profiles/default"
+          umask 077
+          printf '%s' "$NLM_MASTER_TOKEN" > "$HOME/.notebooklm/profiles/default/master_token.json"
+          unset NLM_MASTER_TOKEN
+          notebooklm login --master-token-refresh >/dev/null 2>&1 || { echo 'NotebookLM session mint failed' >&2; exit 1; }
+          notebooklm auth check --test --passive >/dev/null 2>&1 || { echo 'NotebookLM authentication failed' >&2; exit 1; }
+
       - name: Run full inventory
         env:
           NLM_BIN: notebooklm
+          NLM_AUTH_MODE: ${{ vars.NLM_AUTH_MODE || 'legacy' }}
           CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
         run: |
           python connector.py \
@@ -250,6 +314,7 @@ jobs:
       (github.event_name == 'schedule' && github.event.schedule == '0 6 1 * *') ||
       (github.event_name == 'repository_dispatch' && github.event.action == 'digest_trigger')
     runs-on: ubuntu-latest
+    environment: ${{ github.ref_name == 'main' && 'b24-nlm-service' || 'b24-nlm-service-pilot' }}
     # Таймаут поднят 40→90 (2026-09-09): ежемесячный дайджест без --group
     # проходит ВСЕ digest.enabled=true проекты последовательно (2 запроса к
     # NotebookLM на проект — дайджест + обзор). На 01.09.2026 их было 28,
@@ -261,7 +326,7 @@ jobs:
     # над наблюдаемым временем (26-40 мин), тот же принцип, что у джобы sync.
     timeout-minutes: 90
     concurrency:
-      group: nlm-session
+      group: ${{ github.ref_name == 'main' && 'nlm-session' || 'nlm-service-pilot' }}
       cancel-in-progress: false
 
     steps:
@@ -295,14 +360,30 @@ jobs:
         run: npm install
 
       - name: Restore NotebookLM session (seed)
+        if: ${{ vars.NLM_AUTH_MODE != 'master' }}
         run: |
           mkdir -p ~/.notebooklm/profiles/default
           echo "${{ secrets.NLM_STORAGE_STATE }}" | base64 -d \
             > ~/.notebooklm/profiles/default/storage_state.json
 
+      - name: Mint NotebookLM service session
+        if: ${{ vars.NLM_AUTH_MODE == 'master' }}
+        env:
+          NLM_MASTER_TOKEN: ${{ secrets.NOTEBOOKLM_MASTER_TOKEN_JSON }}
+        run: |
+          set -euo pipefail
+          test -n "$NLM_MASTER_TOKEN" || { echo 'Missing NotebookLM master token' >&2; exit 1; }
+          install -d -m 700 "$HOME/.notebooklm/profiles/default"
+          umask 077
+          printf '%s' "$NLM_MASTER_TOKEN" > "$HOME/.notebooklm/profiles/default/master_token.json"
+          unset NLM_MASTER_TOKEN
+          notebooklm login --master-token-refresh >/dev/null 2>&1 || { echo 'NotebookLM session mint failed' >&2; exit 1; }
+          notebooklm auth check --test --passive >/dev/null 2>&1 || { echo 'NotebookLM authentication failed' >&2; exit 1; }
+
       - name: Run digest (Bitrix24/NotebookLM side)
         env:
           NLM_BIN: notebooklm
+          NLM_AUTH_MODE: ${{ vars.NLM_AUTH_MODE || 'legacy' }}
           CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
           # Точечный онбординг одного проекта (repository_dispatch digest_trigger
           # с client_payload.group_id — например, автотриггер из config.php при
@@ -345,9 +426,10 @@ jobs:
   ask:
     if: github.event_name == 'repository_dispatch' && github.event.action == 'ask_trigger'
     runs-on: ubuntu-latest
+    environment: ${{ github.ref_name == 'main' && 'b24-nlm-service' || 'b24-nlm-service-pilot' }}
     timeout-minutes: 15
     concurrency:
-      group: nlm-session-ask
+      group: ${{ github.ref_name == 'main' && 'nlm-session-ask' || 'nlm-service-pilot-ask' }}
       cancel-in-progress: false
 
     steps:
@@ -368,15 +450,34 @@ jobs:
       # Seed из ВТОРОГО секрета (второй независимый логин) — не пересекается
       # с NLM_STORAGE_STATE, используемым sync/full_inventory/digest.
       - name: Restore NotebookLM session (seed, isolated ask profile)
+        if: ${{ vars.NLM_AUTH_MODE != 'master' }}
         run: |
           mkdir -p ~/.notebooklm/profiles/default
           echo "${{ secrets.NLM_STORAGE_STATE_ASK }}" | base64 -d \
             > ~/.notebooklm/profiles/default/storage_state.json
 
+      - name: Mint NotebookLM service session
+        if: ${{ vars.NLM_AUTH_MODE == 'master' }}
+        env:
+          NLM_MASTER_TOKEN: ${{ secrets.NOTEBOOKLM_MASTER_TOKEN_JSON }}
+        run: |
+          set -euo pipefail
+          test -n "$NLM_MASTER_TOKEN" || { echo 'Missing NotebookLM master token' >&2; exit 1; }
+          install -d -m 700 "$HOME/.notebooklm/profiles/default"
+          umask 077
+          printf '%s' "$NLM_MASTER_TOKEN" > "$HOME/.notebooklm/profiles/default/master_token.json"
+          unset NLM_MASTER_TOKEN
+          notebooklm login --master-token-refresh >/dev/null 2>&1 || { echo 'NotebookLM session mint failed' >&2; exit 1; }
+          notebooklm auth check --test --passive >/dev/null 2>&1 || { echo 'NotebookLM authentication failed' >&2; exit 1; }
+
       - name: Run ask
         env:
           NLM_BIN: notebooklm
+          NLM_AUTH_MODE: ${{ vars.NLM_AUTH_MODE || 'legacy' }}
           CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
+          ASK_REQUEST_ID: ${{ github.event.client_payload.request_id }}
+          ASK_GROUP_ID: ${{ github.event.client_payload.group_id }}
+          ASK_COMMAND_ID: ${{ github.event.client_payload.command_id }}
         run: |
           python connector.py \
             --config-url https://anitconf.ru/ntlm/api/config.php \
@@ -384,6 +485,6 @@ jobs:
             --nlm-session-url https://anitconf.ru/ntlm/api/nlm_session_ask.php \
             --connector-token "$CONNECTOR_TOKEN" \
             --ask \
-            --ask-request-id "${{ github.event.client_payload.request_id }}" \
-            --ask-group-id "${{ github.event.client_payload.group_id }}" \
-            --ask-command-id "${{ github.event.client_payload.command_id }}"
+            --ask-request-id "$ASK_REQUEST_ID" \
+            --ask-group-id "$ASK_GROUP_ID" \
+            --ask-command-id "$ASK_COMMAND_ID"

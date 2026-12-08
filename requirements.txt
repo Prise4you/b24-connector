@@ -1,4 +1,4 @@
-notebooklm-py
+notebooklm-py[headless]==0.8.6
 playwright
 python-docx
 openpyxl
