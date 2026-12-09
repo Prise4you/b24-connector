@@ -1555,9 +1555,23 @@ def main():
     parser.add_argument("--ask-group-id", type=int, default=0, help="group_id проекта для ask-запроса")
     parser.add_argument("--ask-command-id", default="", help="id команды из ask.commands в конфиге")
     args = parser.parse_args()
+    if args.group is not None and args.group <= 0:
+        parser.error("--group должен быть положительным group_id")
 
     connector_token = args.connector_token or os.environ.get("CONNECTOR_TOKEN", "")
     nlm_session_url = args.nlm_session_url or os.environ.get("NLM_SESSION_URL", "")
+    nlm_auth_mode = os.environ.get("NLM_AUTH_MODE", "legacy").strip().lower()
+    if nlm_auth_mode not in ("legacy", "master"):
+        raise ValueError("NLM_AUTH_MODE должен быть legacy или master")
+    if nlm_auth_mode == "master":
+        master_token_path = Path.home() / ".notebooklm/profiles/default/master_token.json"
+        if not master_token_path.is_file():
+            raise RuntimeError("Master token NotebookLM не установлен")
+        if not connector_token or (not args.full_inventory and not args.config_url):
+            raise RuntimeError("Master mode требует доступ к актуальному конфигу")
+        # Сессия служебного аккаунта перевыпускается локально. Старую копию
+        # Beget другого аккаунта нельзя ни читать, ни перезаписывать.
+        nlm_session_url = ""
 
     # ── Живая сессия NotebookLM: восстановить с хостинга поверх seed'а ────────
     # Секрет NLM_STORAGE_STATE (восстановленный workflow'ом в DEFAULT_STORAGE) —
@@ -1608,6 +1622,8 @@ def main():
             cfg = fetch_remote_config(args.config_url, connector_token)
             print("  Конфиг получен с хостинга")
         except Exception as e:
+            if nlm_auth_mode == "master":
+                raise RuntimeError("Не удалось получить актуальный конфиг в master mode") from None
             print(f"  ⚠️  Не удалось получить конфиг с хостинга ({e}), использую локальный")
             cfg = load_config(args.config)
     else:
@@ -1623,6 +1639,34 @@ def main():
     if not projects:
         old_nb = cfg.get("targets", {}).get("notebooklm", {}).get("notebook_id", "")
         projects = [{"group_id": int(cfg["group_id"]), "notebook_id": old_nb}]
+
+    pilot_notebook_id = os.environ.get("NLM_PILOT_NOTEBOOK_ID", "")
+    if os.environ.get("NLM_PILOT_REQUIRED") == "1" and not pilot_notebook_id:
+        raise RuntimeError("Не задан ID пилотного блокнота")
+    if pilot_notebook_id:
+        matches = [p for p in projects if int(p.get("group_id", 0)) == args.group]
+        if (args.group is None or len(matches) != 1
+                or matches[0].get("notebook_id") != pilot_notebook_id
+                or not nlm_on):
+            raise RuntimeError("Пилотный group_id/notebook_id не совпадает с актуальным конфигом")
+
+    if nlm_auth_mode == "master" and not args.dry_run and not args.digest and not args.ask:
+        if not nlm_on:
+            raise RuntimeError("NotebookLM disabled in current configuration")
+        selected = [p for p in projects if args.group is None or int(p.get("group_id", 0)) == args.group]
+        targets = [p.get("notebook_id", "") for p in selected]
+        crm = inc.get("crm") or {}
+        if args.group is None and isinstance(crm, dict) and crm.get("enabled"):
+            targets.append(crm.get("notebook_id", ""))
+        if not targets or not all(targets) or len(set(targets)) != len(targets):
+            raise RuntimeError("Service sync needs distinct existing notebook IDs")
+        import load_notebooklm
+        try:
+            visible = {item.get("id") for item in load_notebooklm.list_notebooks(with_source_counts=False)}
+        except Exception:
+            raise RuntimeError("Unable to verify NotebookLM access before sync") from None
+        if not set(targets).issubset(visible):
+            raise RuntimeError("Service account cannot see all configured notebook IDs")
 
     # ── Ежемесячный дайджест: не трогает Bitrix24 вообще, только NotebookLM ──
     if args.digest:
