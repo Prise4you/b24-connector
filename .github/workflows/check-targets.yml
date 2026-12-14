@@ -1,0 +1,35 @@
+name: Check B24 notebook assignments
+on:
+  push:
+    branches: [diagnose/targets-20261215]
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check mappings without reading project content
+        env:
+          CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os, hashlib, collections
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          req = Request('https://anitconf.ru/ntlm/api/config.php?raw=1')
+          req.add_unredirected_header('X-Connector-Token', os.environ['CONNECTOR_TOKEN'])
+          with build_opener(NoRedirect).open(req, timeout=20) as res:
+              cfg = json.load(res)
+          projects = cfg["projects"]
+          crm = cfg.get("include", {}).get("crm") or {}
+          rows = [(int(p.get("group_id") or 0), p.get("notebook_id") or "", bool((p.get("notebook_name") or "").strip())) for p in projects]
+          counts = collections.Counter(n for g,n,t in rows if n)
+          groups = collections.Counter(g for g,n,t in rows)
+          print("MAPPING", len(rows), "crm", bool(crm.get("enabled")), "crm_id", bool(crm.get("notebook_id")), "queue", len(cfg.get("digest_pending_queue") or []))
+          for g,n,t in rows:
+              if not g or not n or counts[n]>1 or groups[g]>1:
+                  print("UNBOUND", g, "empty", not n, "named", t, "repeated_target", counts[n]>1, "repeated_group", groups[g]>1)
+          print("BOUND_HASH",hashlib.sha256(json.dumps(sorted((g,n) for g,n,t in rows if n)).encode()).hexdigest())
+          PY
