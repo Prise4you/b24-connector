@@ -65,6 +65,9 @@ on:
 # job'а этого workflow, независимо от его собственной группы. Держать
 # concurrency только на job-level — единственный способ дать ask реально
 # не ждать sync.
+# С 15 декабря все задания nlm-session используют queue: max. Повтор
+# не должен вытеснять ожидающий обмен. Перед повтором история запусков
+# проверяется ещё раз, уже после получения места в очереди.
 
 jobs:
   # Один последовательный процесс на все проекты + CRM. Параллельная
@@ -98,6 +101,7 @@ jobs:
     timeout-minutes: 300
     concurrency:
       group: nlm-session
+      queue: max
       cancel-in-progress: false
 
     steps:
@@ -205,11 +209,9 @@ jobs:
         run: echo 'Inspect project errors before retrying'
 
       # Подстраховка для автотриггера дайджеста (config.php при включении
-      # digest.enabled): мгновенный digest_trigger dispatch иногда молча
-      # отменяется concurrency-группой nlm-session, если прилетает второй
-      # диспатч раньше, чем первый успел стартовать (штатное поведение
-      # GitHub Actions — pending-прогон вытесняется, без ошибки где-либо;
-      # реальный инцидент 27.07.2026 — два дайджеста молча потерялись).
+      # digest.enabled). До перехода на queue: max второй dispatch вытеснял
+      # первый, 27.07 потерялись два дайджеста. Сохраняем очередь и на
+      # случай сбоев API или неуспешной доставки.
       # config.php параллельно с мгновенным dispatch пишет group_id в
       # digest_pending_queue в config.json. sync гоняется минимум раз в
       # сутки (плюс на каждый sync_trigger от вебхука) и уже сидит в этой
@@ -301,6 +303,7 @@ jobs:
     timeout-minutes: 15
     concurrency:
       group: nlm-session
+      queue: max
       cancel-in-progress: false
 
     steps:
@@ -362,6 +365,7 @@ jobs:
     timeout-minutes: 90
     concurrency:
       group: nlm-session
+      queue: max
       cancel-in-progress: false
 
     steps:
