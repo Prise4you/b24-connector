@@ -23,6 +23,11 @@ jobs:
           with build_opener(NoRedirect).open(req, timeout=20) as res:
               cfg = json.load(res)
           projects = cfg["projects"]
+          for project in projects:
+              if not project.get("notebook_id"):
+                  print("REQUEST",int(project.get("group_id") or 0), "pending",project.get("notebook_pending") is True,
+                        "queued",str(project.get("group_id")) in map(str,cfg.get("digest_pending_queue") or []),
+                        "name_hash", hashlib.sha256(project.get("notebook_name","").strip().casefold().encode()).hexdigest())
           crm = cfg.get("include", {}).get("crm") or {}
           rows = [(int(p.get("group_id") or 0), p.get("notebook_id") or "", bool((p.get("notebook_name") or "").strip())) for p in projects]
           counts = collections.Counter(n for g,n,t in rows if n)
