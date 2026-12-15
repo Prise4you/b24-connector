@@ -181,6 +181,24 @@ def classify() -> None:
         write_output(False)
         return
     if env["ALERT_EVENT"] == "workflow_dispatch":
+        digest_failure = env.get("ALERT_DIGEST_FAILURE_RUN_ID", "")
+        if digest_failure:
+            run_id = positive_int(digest_failure)
+            run = github_get(f"actions/runs/{run_id}", env["GITHUB_TOKEN"])
+            if (run.get("head_repository", {}).get("full_name") != REPO
+                    or run.get("head_branch") != "main" or run.get("path") != WORKFLOW_PATH
+                    or run.get("status") != "completed"):
+                raise ValueError("run must be a completed production sync")
+            import subprocess
+            logs = subprocess.run(["gh", "run", "view", str(run_id), "-R", REPO, "--log"],
+                                  capture_output=True, timeout=60, check=True,
+                                  env={**env, "GH_TOKEN": env["GITHUB_TOKEN"]}).stdout
+            if b"affine_digest_push.mjs" not in logs or b"SyntaxError: Unexpected token" not in logs:
+                raise ValueError("verified digest failure signature not found")
+            write_output(True, "после обмена")
+            with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
+                out.write(f"run_id={run_id}\nattempt={run['run_attempt']}\ndiagnosis=queue-correction\n")
+            return
         replay = env.get("ALERT_REPLAY_RUN_ID", "")
         if replay:
             run_id = positive_int(replay)
@@ -271,7 +289,7 @@ def send() -> None:
     run_id = positive_int(env["ALERT_RUN_ID"])
     attempt = positive_int(env["ALERT_RUN_ATTEMPT"])
     phase = env["ALERT_PHASE"]
-    test = env["ALERT_EVENT"] == "workflow_dispatch"
+    test = env["ALERT_EVENT"] == "workflow_dispatch" and not env.get("ALERT_DIAGNOSIS")
     text = message_text(phase, run_id, attempt, test)
     reason = env.get("ALERT_DIAGNOSIS", "")
     if reason and phase != "восстановлен":
@@ -284,6 +302,7 @@ def send() -> None:
             "delivery": "Панель не подтвердила запись результата.",
             "partial": "Обновление части источников не подтверждено. Проверьте ошибки проектов в панели.",
             "queue": "Проверьте очередь дайджестов и доступность AFFiNE.",
+            "queue-correction": "Уточнение к сообщению о восстановлении: источники NotebookLM обновлены, но доставка двух дайджестов в AFFiNE завершилась ошибкой. Заявки остаются в очереди.",
         }.get(reason.removesuffix("-retry"))
         if detail:
             text += "\n" + detail

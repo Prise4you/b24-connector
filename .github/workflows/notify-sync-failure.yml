@@ -10,6 +10,10 @@ on:
         description: 'Historical successful sync ID for recovery test (optional)'
         required: false
         type: string
+      digest_failure_run_id:
+        description: 'Report verified legacy digest queue failure'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -48,6 +52,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           ALERT_REPLAY_RUN_ID: ${{ inputs.recovery_run_id }}
+          ALERT_DIGEST_FAILURE_RUN_ID: ${{ inputs.digest_failure_run_id }}
           ALERT_EVENT: ${{ github.event_name }}
           ALERT_RUN_ID: ${{ github.event.workflow_run.id || github.run_id }}
           ALERT_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt || github.run_attempt }}

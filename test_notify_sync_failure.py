@@ -17,6 +17,21 @@ def sync_job(conclusion, connector=None, extra=None):
 
 
 class AlertTest(unittest.TestCase):
+    def test_verified_historical_queue_failure_can_be_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            env = {"ALERT_EVENT": "workflow_dispatch", "GITHUB_REPOSITORY": alert.REPO,
+                   "GITHUB_REF": "refs/heads/main", "ALERT_DIGEST_FAILURE_RUN_ID": "123",
+                   "GITHUB_TOKEN": "fake", "GITHUB_OUTPUT": str(output)}
+            run = {"head_repository": {"full_name": alert.REPO}, "head_branch": "main",
+                   "path": alert.WORKFLOW_PATH, "status": "completed", "run_attempt": 1}
+            result = type("Result", (), {"stdout": b"affine_digest_push.mjs SyntaxError: Unexpected token"})()
+            with patch.dict("os.environ", env, clear=True), \
+                 patch.object(alert, "github_get", return_value=run), \
+                 patch("subprocess.run", return_value=result):
+                alert.classify()
+            self.assertIn("diagnosis=queue-correction", output.read_text(encoding="utf-8"))
+
     def recovery_history(self, prior="failure", overlap=False, attempt=1,
                          newer=False, historical=False):
         current = sync_job("success", "success")[0]
