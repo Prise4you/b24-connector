@@ -1,4 +1,5 @@
 name: B24 → NotebookLM Sync
+run-name: ${{ inputs.recovery_of && format('Auto-recovery for run {0}', inputs.recovery_of) || (inputs.group_id && 'Scoped NotebookLM sync' || 'B24 → NotebookLM Sync') }}
 
 env:
   PYTHONUNBUFFERED: '1'
@@ -38,6 +39,10 @@ on:
   # Ручной запуск через интерфейс GitHub (только job sync — см. его if:)
   workflow_dispatch:
     inputs:
+      recovery_of:
+        description: 'Original failed run, set by the recovery worker'
+        required: false
+        type: string
       group_id:
         description: 'Optional single B24 group for a scoped sync'
         required: false
@@ -87,6 +92,7 @@ jobs:
       github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
     environment: b24-nlm-service-pilot
     timeout-minutes: 300
@@ -97,9 +103,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Scoped exchange
+        if: inputs.group_id != ''
+        run: echo 'Scoped run cannot close a production incident'
+
+      - name: Automatic retry
+        if: inputs.recovery_of != ''
+        env:
+          SOURCE_RUN: ${{ inputs.recovery_of }}
+          GITHUB_TOKEN: ${{ github.token }}
+          AUTH_MODE: ${{ vars.NLM_AUTH_MODE }}
+          DISABLED: ${{ vars.NLM_DISABLE_RECOVERY }}
+          CHECK_RECOVERY: '1'
+        run: |
+          python3 -m scripts.recover_sync
 
       - name: Validate service sync
-        if: ${{ vars.NLM_AUTH_MODE == 'master' }}
         env:
           GROUP_ID: ${{ inputs.group_id }}
           NLM_AUTH_MODE: ${{ vars.NLM_AUTH_MODE }}
@@ -107,7 +129,7 @@ jobs:
           CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
         run: |
           test -z "$GROUP_ID" || test "$GROUP_ID" = '624' || { echo 'Scoped rollout requires group 624' >&2; exit 1; }
-          test "$NLM_AUTH_MODE" = 'master' || { echo 'Pilot requires master mode' >&2; exit 1; }
+          case "$NLM_AUTH_MODE" in master|legacy) ;; *) echo 'Unknown authentication mode' >&2; exit 1 ;; esac
           test -z "$GROUP_ID" || test -n "$PILOT_NOTEBOOK_ID" || { echo 'Missing pilot notebook ID' >&2; exit 1; }
           test -n "$CONNECTOR_TOKEN" || { echo 'Missing connector token' >&2; exit 1; }
 
@@ -136,17 +158,11 @@ jobs:
         if: ${{ vars.NLM_AUTH_MODE == 'master' }}
         env:
           NLM_MASTER_TOKEN: ${{ secrets.NOTEBOOKLM_MASTER_TOKEN_JSON }}
-        run: |
-          set -euo pipefail
-          test -n "$NLM_MASTER_TOKEN" || { echo 'Missing NotebookLM master token' >&2; exit 1; }
-          install -d -m 700 "$HOME/.notebooklm/profiles/default"
-          umask 077
-          printf '%s' "$NLM_MASTER_TOKEN" > "$HOME/.notebooklm/profiles/default/master_token.json"
-          unset NLM_MASTER_TOKEN
-          notebooklm login --master-token-refresh >/dev/null 2>&1 || { echo 'NotebookLM session mint failed' >&2; exit 1; }
-          notebooklm auth check --test --passive >/dev/null 2>&1 || { echo 'NotebookLM authentication failed' >&2; exit 1; }
+          EXPECTED_ACCOUNT_EMAIL: ${{ secrets.EXPECTED_ACCOUNT_EMAIL }}
+        run: bash scripts/mint_session.sh
 
       - name: Run connector
+        id: connector
         env:
           NLM_BIN: notebooklm
           NLM_AUTH_MODE: ${{ vars.NLM_AUTH_MODE || 'legacy' }}
@@ -168,6 +184,26 @@ jobs:
             --connector-token "$CONNECTOR_TOKEN" \
             "${STATUS_ARGS[@]}" "${GROUP_ARGS[@]}"
 
+      - name: Binding conflict
+        if: failure() && steps.connector.outputs.incident == 'bindings'
+        run: echo 'Check quarantined project bindings in the application'
+
+      - name: Session unavailable
+        if: failure() && steps.connector.outputs.incident == 'session'
+        run: echo 'Session needs renewal'
+
+      - name: Temporary network failure
+        if: failure() && steps.connector.outputs.incident == 'network'
+        run: echo 'Transient service error'
+
+      - name: Status delivery failed
+        if: failure() && steps.connector.outputs.incident == 'delivery'
+        run: echo 'Missing application acknowledgement'
+
+      - name: Incomplete project exchange
+        if: failure() && steps.connector.outputs.incident == 'partial'
+        run: echo 'Inspect project errors before retrying'
+
       # Подстраховка для автотриггера дайджеста (config.php при включении
       # digest.enabled): мгновенный digest_trigger dispatch иногда молча
       # отменяется concurrency-группой nlm-session, если прилетает второй
@@ -182,14 +218,17 @@ jobs:
       # запушенного проекта не вредит: affine_digest_push.mjs идемпотентен
       # (Обзор создаётся один раз, Журнал/<Месяц> — create-or-replace).
       - name: Check digest queue
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.group_id == '' }}
+        if: >-
+          !cancelled() && (success() || steps.connector.outputs.incident == 'bindings') &&
+          (github.event_name != 'workflow_dispatch' || inputs.group_id == '')
         id: check_queue
         env:
           CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
         run: |
-          IDS=$(curl -s -H "X-Connector-Token: $CONNECTOR_TOKEN" \
+          set -euo pipefail
+          IDS=$(curl -fsS --max-time 30 -H "X-Connector-Token: $CONNECTOR_TOKEN" \
             "https://anitconf.ru/ntlm/api/config.php?raw=1" \
-            | jq -r '.digest_pending_queue // [] | map(tostring) | join(" ")')
+            | jq -er 'if (.projects|type) != "array" then error("bad config") else .digest_pending_queue // [] end | map(tostring) | if all(.[];test("^[1-9][0-9]*$")) then unique | join(" ") else error("invalid queue") end')
           echo "ids=$IDS" >> "$GITHUB_OUTPUT"
           if [ -n "$IDS" ]; then
             echo "has_queue=true" >> "$GITHUB_OUTPUT"
@@ -198,23 +237,27 @@ jobs:
           fi
 
       - name: Node 20 (digest queue drain)
-        if: steps.check_queue.outputs.has_queue == 'true'
+        id: queue_node
+        if: "!cancelled() && steps.check_queue.outcome == 'success' && steps.check_queue.outputs.has_queue == 'true'"
         uses: actions/setup-node@v4
         with:
           node-version: '20'
 
       # Версия зафиксирована сознательно — см. тот же шаг в джобе digest.
       - name: Install affine-mcp-server (pinned)
-        if: steps.check_queue.outputs.has_queue == 'true'
+        id: queue_mcp
+        if: "!cancelled() && steps.queue_node.outcome == 'success' && steps.check_queue.outputs.has_queue == 'true'"
         run: npm install -g affine-mcp-server@2.5.0
 
       - name: Install Node deps for push script
-        if: steps.check_queue.outputs.has_queue == 'true'
+        id: queue_deps
+        if: "!cancelled() && steps.queue_mcp.outcome == 'success' && steps.check_queue.outputs.has_queue == 'true'"
         working-directory: scripts
         run: npm install
 
       - name: Drain digest queue
-        if: steps.check_queue.outputs.has_queue == 'true'
+        id: drain
+        if: "!cancelled() && steps.queue_deps.outcome == 'success' && steps.check_queue.outputs.has_queue == 'true'"
         env:
           NLM_BIN: notebooklm
           NLM_AUTH_MODE: ${{ vars.NLM_AUTH_MODE || 'legacy' }}
@@ -224,6 +267,8 @@ jobs:
           AFFINE_API_TOKEN: ${{ secrets.AFFINE_API_TOKEN }}
           QUEUE_IDS: ${{ steps.check_queue.outputs.ids }}
         run: |
+          set -euo pipefail
+          failed=0
           for GID in $QUEUE_IDS; do
             echo "→ дренаж дайджеста для group_id=$GID"
             if python connector.py \
@@ -232,16 +277,19 @@ jobs:
                 --nlm-session-url https://anitconf.ru/ntlm/api/nlm_session.php \
                 --connector-token "$CONNECTOR_TOKEN" \
                 --digest --group "$GID" \
-              && node scripts/affine_digest_push.mjs; then
-              echo "✅ group_id=$GID обработан, снимаю с очереди"
-              curl -s -o /dev/null -X POST \
+              && jq -e --arg gid "$GID" 'def valid: length == 1 and (.[0].group_id | tostring) == $gid and (.[0].markdown | length) > 0; (.digests | valid) and (.overviews | valid)' out/digest_payload.json >/dev/null \
+              && node scripts/affine_digest_push.mjs \
+              && curl -fsS --max-time 30 -X POST \
                 -H "X-Connector-Token: $CONNECTOR_TOKEN" -H "Content-Type: application/json" \
                 --data "{\"patch\":{\"kind\":\"digest_queue_ack\",\"group_id\":$GID}}" \
-                https://anitconf.ru/ntlm/api/config.php
+                https://anitconf.ru/ntlm/api/config.php | jq -e '.ok == true' >/dev/null; then
+              echo "✅ group_id=$GID обработан, снятие подтверждено"
             else
-              echo "⚠️ group_id=$GID не удалось — остаётся в очереди до следующего прогона"
+              failed=1
+              echo "⚠️ group_id=$GID обработка или снятие с очереди не подтверждены"
             fi
           done
+          exit "$failed"
 
   # Полная инвентаризация NotebookLM-аккаунта — ТОЛЬКО по ручному запросу
   # из админки (кнопка «Сканировать аккаунт»), не участвует в плановом/webhook
@@ -299,6 +347,9 @@ jobs:
       (github.event_name == 'schedule' && github.event.schedule == '0 6 1 * *') ||
       (github.event_name == 'repository_dispatch' && github.event.action == 'digest_trigger')
     runs-on: ubuntu-latest
+    environment: b24-nlm-service-pilot
+    permissions:
+      contents: read
     # Таймаут поднят 40→90 (2026-09-09): ежемесячный дайджест без --group
     # проходит ВСЕ digest.enabled=true проекты последовательно (2 запроса к
     # NotebookLM на проект — дайджест + обзор). На 01.09.2026 их было 28,
@@ -316,6 +367,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Python 3.11
         uses: actions/setup-python@v5
@@ -330,7 +383,7 @@ jobs:
 
       - name: Install Python dependencies
         run: |
-          pip install -r requirements.txt
+          pip install -r requirements.txt 'notebooklm-py[headless]==0.8.6'
           playwright install chromium --with-deps
 
       # Версия зафиксирована сознательно: affine-mcp-server — неофициальный
@@ -344,14 +397,23 @@ jobs:
         run: npm install
 
       - name: Restore NotebookLM session (seed)
+        if: vars.NLM_AUTH_MODE == 'legacy'
         run: |
           mkdir -p ~/.notebooklm/profiles/default
           echo "${{ secrets.NLM_STORAGE_STATE }}" | base64 -d \
             > ~/.notebooklm/profiles/default/storage_state.json
 
+      - name: Mint NotebookLM service session
+        if: ${{ vars.NLM_AUTH_MODE == 'master' }}
+        env:
+          NLM_MASTER_TOKEN: ${{ secrets.NOTEBOOKLM_MASTER_TOKEN_JSON }}
+          EXPECTED_ACCOUNT_EMAIL: ${{ secrets.EXPECTED_ACCOUNT_EMAIL }}
+        run: bash scripts/mint_session.sh
+
       - name: Run digest (Bitrix24/NotebookLM side)
         env:
           NLM_BIN: notebooklm
+          NLM_AUTH_MODE: ${{ vars.NLM_AUTH_MODE }}
           CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
           # Точечный онбординг одного проекта (repository_dispatch digest_trigger
           # с client_payload.group_id — например, автотриггер из config.php при
@@ -359,8 +421,10 @@ jobs:
           # digest_trigger без group_id, тогда обрабатываются все проекты разом.
           DIGEST_GROUP_ID: ${{ github.event.client_payload.group_id }}
         run: |
+          case "$NLM_AUTH_MODE" in master|legacy) ;; *) exit 1 ;; esac
           GROUP_ARG=()
           if [ -n "$DIGEST_GROUP_ID" ]; then
+            [[ "$DIGEST_GROUP_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
             GROUP_ARG=(--group "$DIGEST_GROUP_ID")
           fi
           python connector.py \

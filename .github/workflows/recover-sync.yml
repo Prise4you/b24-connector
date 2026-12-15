@@ -1,0 +1,43 @@
+name: B24 NotebookLM recovery worker
+on:
+  workflow_run:
+    workflows: ["B24 → NotebookLM Sync"]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      inspect_run:
+        description: "Inspect a completed run without starting a sync"
+        type: string
+        required: true
+permissions: {}
+jobs:
+  diagnose:
+    if: >-
+      github.repository == 'Prise4you/b24-connector' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+      vars.NLM_DISABLE_RECOVERY != 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (github.event.workflow_run.head_repository.full_name == github.repository &&
+         github.event.workflow_run.repository.full_name == github.repository &&
+         github.event.workflow_run.head_branch == 'main' &&
+         github.event.workflow_run.path == '.github/workflows/sync.yml' &&
+         github.event.workflow_run.conclusion == 'failure'))
+    runs-on: ubuntu-latest
+    concurrency:
+      group: recover-sync-${{ github.event.workflow_run.id || github.run_id }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: write
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Diagnose failed sync and recover temporary faults
+        run: python3 -m scripts.recover_sync
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ github.event.workflow_run.id || inputs.inspect_run }}

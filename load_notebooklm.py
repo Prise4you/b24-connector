@@ -190,6 +190,16 @@ def upload_files(notebook_id: str, file_list: list) -> None:
         upload_doc(notebook_id, file_path, title)
 
 
+def can_read_notebook(notebook_id: str) -> bool:
+    """Direct probe for a shared notebook missing in the account index."""
+    try:
+        data = json.loads(_run(["source", "list", "-n", notebook_id, "--json"], timeout=60))
+        return (isinstance(data, dict) and data.get("notebook_id") == notebook_id
+                and isinstance(data.get("sources"), list))
+    except (NotebookLMError, json.JSONDecodeError):
+        return False
+
+
 def _list_sources(notebook_id: str) -> Optional[list]:
     """
     Сырой список источников ноутбука: [{id, title, created_at}, ...].
@@ -202,7 +212,7 @@ def _list_sources(notebook_id: str) -> Optional[list]:
         out = _run(["source", "list", "-n", notebook_id, "--json"], timeout=60)
         data = json.loads(out)
         srcs = data.get("sources") if isinstance(data, dict) else data
-        return srcs if isinstance(srcs, list) else []
+        return srcs if isinstance(srcs, list) else None
     except (NotebookLMError, json.JSONDecodeError):
         return None
 

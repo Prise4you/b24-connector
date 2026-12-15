@@ -23,9 +23,32 @@ FAILED = {"failure", "timed_out", "cancelled"}
 PHASES = {"обмен", "подготовка", "после обмена", "тест", "восстановлен"}
 
 
+def diagnose(job):
+    steps = job.get("steps", [])
+    passed = {s["name"] for s in steps if s.get("conclusion") == "success"}
+    failed = {s["name"] for s in steps if s.get("conclusion") == "failure"}
+    if "Binding conflict" in passed:
+        return "bindings"
+    if "Status delivery failed" in passed:
+        return "delivery"
+    if "Incomplete project exchange" in passed:
+        return "partial"
+    if "Mint NotebookLM service session" in failed:
+        return "identity"
+    if "Session unavailable" in passed:
+        return "session"
+    if "Temporary network failure" in passed:
+        return "network"
+    if "Install dependencies" in failed:
+        return "bootstrap"
+    if "Run connector" in passed:
+        return "queue"
+    return "unknown"
+
+
 def classify_sync(jobs: list[dict]) -> str | None:
     sync = next((job for job in jobs if job.get("name") == "sync"), None)
-    if not sync or sync.get("conclusion") not in FAILED:
+    if not sync or sync.get("conclusion") not in FAILED or not actual_sync([sync]):
         return None
     steps = sync.get("steps") or []
     # Pending runs displaced by GitHub concurrency can have a cancelled job
@@ -85,6 +108,12 @@ def github_get(path: str, token: str) -> dict:
 
 def actual_sync(jobs: list[dict]) -> dict | None:
     job = next((j for j in jobs if j.get("name") == "sync"), None)
+    if job and any((s.get("name") == "Scoped exchange" and s.get("conclusion") == "success")
+                   or (s.get("name") == "Automatic retry" and s.get("conclusion") == "failure")
+                   or (s.get("name") == "Check digest queue" and s.get("conclusion") == "skipped"
+                       and job.get("conclusion") == "success")
+                   for s in job.get("steps", [])):
+        return None
     if job and any(s.get("conclusion") not in (None, "skipped")
                    for s in job.get("steps", [])):
         return job
@@ -174,7 +203,17 @@ def classify() -> None:
     if env["ALERT_RUN_CONCLUSION"] == "success":
         phase = "восстановлен" if recovered(run_id, attempt, env["GITHUB_TOKEN"]) else None
     else:
-        phase = classify_sync(fetch_attempt_jobs(run_id, attempt, env["GITHUB_TOKEN"]))
+        jobs = fetch_attempt_jobs(run_id, attempt, env["GITHUB_TOKEN"])
+        phase = classify_sync(jobs)
+        job = actual_sync(jobs)
+        if phase and job:
+            reason = diagnose(job)
+            if any(s.get("name") == "Automatic retry" and s.get("conclusion") == "success"
+                   for s in job["steps"]):
+                reason += "-retry"
+            if reason != "unknown":
+                with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
+                    out.write(f"diagnosis={reason}\n")
     write_output(phase is not None, phase or "")
 
 
@@ -234,6 +273,22 @@ def send() -> None:
     phase = env["ALERT_PHASE"]
     test = env["ALERT_EVENT"] == "workflow_dispatch"
     text = message_text(phase, run_id, attempt, test)
+    reason = env.get("ALERT_DIAGNOSIS", "")
+    if reason and phase != "восстановлен":
+        detail = {
+            "bindings": "Проверьте привязки и доступ к блокнотам в журнале проектов. Проблемные группы пропущены.",
+            "network": "Временная ошибка сети или сервиса.",
+            "session": "Не удалось подтвердить сессию NotebookLM.",
+            "identity": "Проверьте вход служебного аккаунта и его настройки в GitHub.",
+            "bootstrap": "Не удалось установить зависимости.",
+            "delivery": "Панель не подтвердила запись результата.",
+            "partial": "Обновление части источников не подтверждено. Проверьте ошибки проектов в панели.",
+            "queue": "Проверьте очередь дайджестов и доступность AFFiNE.",
+        }.get(reason.removesuffix("-retry"))
+        if detail:
+            text += "\n" + detail
+        if reason.endswith("-retry"):
+            text += "\nАвтоматический повтор не помог. Нужна проверка."
     message_id = send_message(env["B24_NLM_ALERT_WEBHOOK"], text)
     print(f"Bitrix24 alert delivered: message_id={message_id}")
 

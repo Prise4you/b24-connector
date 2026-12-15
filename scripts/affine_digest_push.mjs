@@ -67,6 +67,7 @@ async function waitForHealthz(baseUrl, timeoutMs = 15000) {
 }
 
 function textOf(result) {
+  if (result.isError) throw new Error("AFFiNE отклонил запрос");
   return result.content?.[0]?.text ?? "{}";
 }
 
@@ -150,6 +151,7 @@ async function main() {
     }
 
     async function linkDoc(parentId, docId) {
+      if (!docId) throw new Error("AFFiNE не подтвердил создание документа");
       const node = jsonOf(await client.callTool({
         name: "add_organize_link",
         arguments: { folderId: parentId, type: "doc", targetId: docId },
@@ -200,10 +202,10 @@ async function main() {
           const period = p.digest.period_ru;
           const existingId = await findDocInFolder(period, journalFolder.id);
           if (existingId) {
-            await client.callTool({
+            textOf(await client.callTool({
               name: "replace_doc_with_markdown",
               arguments: { docId: existingId, markdown: p.digest.markdown },
-            });
+            }));
             console.log(`  ✅ [${period}] обновлён (docId=${existingId})`);
           } else {
             const created = await client.callTool({

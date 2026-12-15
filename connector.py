@@ -31,6 +31,7 @@ from typing import Optional
 sys.path.insert(0, str(Path(__file__).parent))
 from b24_client import B24Client, B24Error
 import security
+import sync_health as health
 
 # ─── конфиг ───────────────────────────────────────────────────────────────────
 
@@ -118,7 +119,8 @@ def push_notebook_id_patch(url: str, token: str, kind: str, notebook_id: str,
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=15) as resp:
-        resp.read()
+        if json.load(resp).get("ok") is not True:
+            raise RuntimeError("Хостинг не подтвердил привязку блокнота")
 
 
 def fetch_remote_nlm_session(url: str, token: str) -> Optional[str]:
@@ -1623,6 +1625,8 @@ def main():
             print("  Конфиг получен с хостинга")
         except Exception as e:
             if nlm_auth_mode == "master":
+                if health.temporary_error(e):
+                    health.report("network")
                 raise RuntimeError("Не удалось получить актуальный конфиг в master mode") from None
             print(f"  ⚠️  Не удалось получить конфиг с хостинга ({e}), использую локальный")
             cfg = load_config(args.config)
@@ -1644,36 +1648,35 @@ def main():
     if os.environ.get("NLM_PILOT_REQUIRED") == "1" and not pilot_notebook_id:
         raise RuntimeError("Не задан ID пилотного блокнота")
     if pilot_notebook_id:
-        matches = [p for p in projects if int(p.get("group_id", 0)) == args.group]
+        matches = [p for p in projects if health.group_id(p) == args.group]
         if (args.group is None or len(matches) != 1
                 or matches[0].get("notebook_id") != pilot_notebook_id
                 or not nlm_on):
             raise RuntimeError("Пилотный group_id/notebook_id не совпадает с актуальным конфигом")
 
-    if nlm_auth_mode == "master" and not args.dry_run and not args.digest and not args.ask:
+    blocked = {}
+    if nlm_auth_mode == "master" and not args.dry_run and not args.ask:
         if not nlm_on:
             raise RuntimeError("NotebookLM disabled in current configuration")
-        selected = [p for p in projects if args.group is None or int(p.get("group_id", 0)) == args.group]
-        targets = [p.get("notebook_id", "") for p in selected]
         crm = inc.get("crm") or {}
-        if args.group is None and isinstance(crm, dict) and crm.get("enabled"):
-            targets.append(crm.get("notebook_id", ""))
-        if not targets or not all(targets) or len(set(targets)) != len(targets):
-            raise RuntimeError("Service sync needs distinct existing notebook IDs")
         import load_notebooklm
-        try:
-            visible = {item.get("id") for item in load_notebooklm.list_notebooks(with_source_counts=False)}
-        except Exception:
-            raise RuntimeError("Unable to verify NotebookLM access before sync") from None
-        if not set(targets).issubset(visible):
-            raise RuntimeError("Service account cannot see all configured notebook IDs")
+        inventory = load_notebooklm.list_notebooks(with_source_counts=False)
+        if not inventory and not load_notebooklm.session_status().get("ok"):
+            health.report("session")
+            raise RuntimeError("Не удалось проверить сессию NotebookLM")
+        visible = {n["id"] for n in inventory}
+        blocked = health.validate_targets(projects, crm, visible, load_notebooklm.can_read_notebook)
+        if args.group and not any(health.group_id(p) == args.group for p in projects):
+            raise RuntimeError("Группа не найдена в текущей конфигурации")
 
     # ── Ежемесячный дайджест: не трогает Bitrix24 вообще, только NotebookLM ──
     if args.digest:
         print("→ Ежемесячный дайджест проектов...")
         digest_projects = projects
         if args.group:
-            digest_projects = [p for p in projects if int(p.get("group_id", 0)) == args.group]
+            digest_projects = [p for p in projects if health.group_id(p) == args.group]
+            if not any((p.get("digest") or {}).get("enabled") for p in digest_projects):
+                raise RuntimeError("Группа не найдена или дайджест отключён")
 
         import load_notebooklm
         # Дайджест подводит итог ЗАВЕРШИВШЕГОСЯ месяца, а крон стоит на 1 число:
@@ -1689,7 +1692,10 @@ def main():
             digest_cfg = proj.get("digest") or {}
             if not digest_cfg.get("enabled"):
                 continue
-            group_id = int(proj.get("group_id", 0))
+            group_id = health.group_id(proj)
+            if projects.index(proj) in blocked:
+                digest_errors.append({"group_id": group_id, "error": blocked[projects.index(proj)]})
+                continue
             nb_id = proj.get("notebook_id", "")
             nb_title = proj.get("notebook_name") or f"group {group_id}"
             project_type = proj.get("project_type", "client")
@@ -1908,7 +1914,12 @@ def main():
     for idx, proj in enumerate(projects):
         if args.crm_only:
             continue
-        if args.group and int(proj["group_id"]) != args.group:
+        if args.group and health.group_id(proj) != args.group:
+            continue
+        if idx in blocked:
+            gid = health.group_id(proj)
+            print(f"Пропуск группы {gid}: {blocked[idx]}")
+            nlm_errors.append({"group_id": gid, "name": f"group {gid}", "error": blocked[idx]})
             continue
         try:
             group_id   = int(proj["group_id"])
@@ -2104,6 +2115,9 @@ def main():
     crm_cfg = inc.get("crm", {})
     if args.group:
         crm_cfg = {}  # пропускаем CRM при синхронизации одного проекта
+    elif len(projects) in blocked:
+        nlm_errors.append({"group_id": 0, "name": "CRM", "error": blocked[len(projects)]})
+        crm_cfg = {}
     if crm_cfg.get("enabled"):
         crm_dir = str(Path(out_dir) / "crm")
         crm_docs = {}
@@ -2250,6 +2264,13 @@ def main():
                     payload["notebooks"] = load_notebooklm.project_notebooks_snapshot(known_notebooks)
             except Exception as e:
                 print(f"  ⚠️  Снимок NotebookLM не собран: {e}")
+        if nlm_auth_mode == "master" and nlm_on and not args.dry_run:
+            if not payload.get("nlm_session", {}).get("ok"):
+                nlm_session_dead = True
+                payload.update(status="error", error="Проверка сессии служебного аккаунта не прошла")
+            elif not payload.get("notebooks") or any(n.get("sources") is None for n in payload["notebooks"]):
+                nlm_errors.append({"group_id": 0, "error": "Не удалось проверить источники"})
+                payload.update(status="partial", partial_errors=project_errors + nlm_errors)
         print(f"\n→ Отправляю статус на {args.status_url} ...")
         status_post_ok = post_run_status(args.status_url, connector_token, payload)
 
@@ -2277,6 +2298,15 @@ def main():
         return
 
     if nlm_session_dead or project_errors or nlm_errors or not status_post_ok:
+        errors = project_errors + nlm_errors
+        if blocked:
+            health.report("bindings")
+        elif nlm_session_dead:
+            health.report("session")
+        elif errors and all(health.temporary_error(e["error"]) for e in errors):
+            health.report("network")
+        else:
+            health.report("partial" if errors else "delivery")
         sys.exit(1)
 
     print(f"\n{'═'*50}")
@@ -2289,6 +2319,8 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit(0)
     except Exception as _exc:
+        if health.temporary_error(_exc):
+            health.report("network")
         # Попытка отправить статус ошибки на хостинг, если --status-url задан
         import traceback
         traceback.print_exc()
@@ -2302,7 +2334,7 @@ if __name__ == "__main__":
             if _a == "--connector-token" and _i + 1 < len(_args):
                 _token = _args[_i + 1]
         _token = _token or os.environ.get("CONNECTOR_TOKEN", "")
-        if _status_url and _token:
+        if _status_url and _token and "--digest" not in _args:
             post_run_status(_status_url, _token, {
                 "ts":     datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
                 "mode":   "unknown",
