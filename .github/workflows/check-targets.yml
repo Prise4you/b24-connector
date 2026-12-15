@@ -9,10 +9,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - run: python -m pip install 'cryptography==46.0.3'
-      - name: Check mappings without reading project content
+      - name: Apply two missing assignments and read back all targets
         env:
-          REPORT_KEY: ${{ secrets.REPORT_KEY }}
+          REPAIR_PLAN: ${{ secrets.REPAIR_PLAN }}
           CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
         run: |
           python - <<'PY'
@@ -26,9 +25,45 @@ jobs:
           with build_opener(NoRedirect).open(req, timeout=20) as res:
               cfg = json.load(res)
           projects = cfg["projects"]
-          from cryptography.fernet import Fernet
-          missing = {int(p["group_id"]):p["notebook_name"] for p in projects if not p.get("notebook_id") and int(p["group_id"]) in (634,342)}
-          print("REPORT="+Fernet(os.environ["REPORT_KEY"].encode()).encrypt(json.dumps(missing).encode()).decode())
+          from uuid import UUID
+          plan=json.loads(os.environ["REPAIR_PLAN"])
+          if set(plan)!={"634","342"} or len({v["id"] for v in plan.values()})!=2:
+              raise SystemExit("Unexpected repair plan")
+          def read():
+              with build_opener(NoRedirect).open(req, timeout=20) as res:
+                  return json.load(res)["projects"]
+          def check(rows):
+              if len(rows)!=36 or len({int(p["group_id"]) for p in rows})!=36:
+                  raise SystemExit("Configuration changed")
+              known=sorted((int(p["group_id"]),p["notebook_id"]) for p in rows if str(p["group_id"]) not in plan)
+              if hashlib.sha256(json.dumps(known).encode()).hexdigest()!="209efbbef02f22f4c1c43ff4d52468edf20df422eda0639483f4013279e6759d":
+                  raise SystemExit("Baseline mismatch")
+              for key,entry in plan.items():
+                  p,=[p for p in rows if str(p["group_id"])==key]
+                  if (str(UUID(entry["id"]))!=entry["id"] or entry["id"] in dict(known).values()
+                          or p["notebook_name"]!=entry["name"] or p.get("notebook_id") not in ("",None,entry["id"])):
+                      raise SystemExit("Target changed")
+          check(projects)
+          for key,entry in plan.items():
+              rows=read()
+              check(rows)
+              if any(str(p["group_id"])==key and p.get("notebook_id")==entry["id"] for p in rows):
+                  continue
+              patch={"kind":"project","group_id":int(key),"notebook_id":entry["id"]}
+              post=Request('https://anitconf.ru/ntlm/api/config.php',data=json.dumps({"patch":patch}).encode(),headers={"Content-Type":"application/json"})
+              post.add_unredirected_header("X-Connector-Token",os.environ["CONNECTOR_TOKEN"])
+              with build_opener(NoRedirect).open(post,timeout=20) as res:
+                  if json.load(res).get("ok") is not True:
+                      raise SystemExit("Patch rejected")
+              projects=read()
+              check(projects)
+              if not any(str(p["group_id"])==key and p.get("notebook_id")==entry["id"] for p in projects):
+                  raise SystemExit("Readback mismatch")
+              print("Verified assignment",int(key))
+          projects=read()
+          check(projects)
+          if len({p.get("notebook_id") for p in projects if p.get("notebook_id")})!=36:
+              raise SystemExit("Incomplete binding")
           for project in projects:
               if not project.get("notebook_id"):
                   print("REQUEST",int(project.get("group_id") or 0), "pending",project.get("notebook_pending") is True,
