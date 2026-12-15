@@ -1,81 +1,64 @@
-name: Check B24 notebook assignments
+name: Isolated queue acceptance
 on:
   push:
     branches: [diagnose/targets-20261215]
-permissions: {}
+permissions:
+  contents: read
 jobs:
-  check:
-    environment: b24-nlm-repair-1215
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    concurrency:
+      group: verify-queue-dec15
+      queue: max
+      cancel-in-progress: false
     steps:
-      - name: Apply two missing assignments and read back all targets
+      - uses: actions/checkout@v4
+        with:
+          ref: 1b1c6432a4333ce71f629b0dc0ddf65100acbb55
+          persist-credentials: false
+      - run: python3 -X utf8 -B -m unittest discover
+      - name: Check drain with synthetic documents and no network
         env:
-          REPAIR_PLAN: ${{ secrets.REPAIR_PLAN }}
-          CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
+          CONNECTOR_TOKEN: fake
+          QUEUE_IDS: '1 2 3 4'
         run: |
-          python - <<'PY'
-          import json, os, hashlib, collections
-          from urllib.request import HTTPRedirectHandler, Request, build_opener
-          class NoRedirect(HTTPRedirectHandler):
-              def redirect_request(self, *args):
-                  return None
-          req = Request('https://anitconf.ru/ntlm/api/config.php?raw=1')
-          req.add_unredirected_header('X-Connector-Token', os.environ['CONNECTOR_TOKEN'])
-          with build_opener(NoRedirect).open(req, timeout=20) as res:
-              cfg = json.load(res)
-          projects = cfg["projects"]
-          from uuid import UUID
-          plan=json.loads(os.environ["REPAIR_PLAN"])
-          if set(plan)!={"634","342"} or len({v["id"] for v in plan.values()})!=2:
-              raise SystemExit("Unexpected repair plan")
-          def read():
-              with build_opener(NoRedirect).open(req, timeout=20) as res:
-                  return json.load(res)["projects"]
-          def check(rows):
-              if len(rows)!=36 or len({int(p["group_id"]) for p in rows})!=36:
-                  raise SystemExit("Configuration changed")
-              known=sorted((int(p["group_id"]),p["notebook_id"]) for p in rows if str(p["group_id"]) not in plan)
-              if hashlib.sha256(json.dumps(known).encode()).hexdigest()!="209efbbef02f22f4c1c43ff4d52468edf20df422eda0639483f4013279e6759d":
-                  raise SystemExit("Baseline mismatch")
-              for key,entry in plan.items():
-                  p,=[p for p in rows if str(p["group_id"])==key]
-                  if (str(UUID(entry["id"]))!=entry["id"] or entry["id"] in dict(known).values()
-                          or p["notebook_name"]!=entry["name"] or p.get("notebook_id") not in ("",None,entry["id"])):
-                      raise SystemExit("Target changed")
-          check(projects)
-          for key,entry in plan.items():
-              rows=read()
-              check(rows)
-              if any(str(p["group_id"])==key and p.get("notebook_id")==entry["id"] for p in rows):
-                  continue
-              patch={"kind":"project","group_id":int(key),"notebook_id":entry["id"]}
-              post=Request('https://anitconf.ru/ntlm/api/config.php',data=json.dumps({"patch":patch}).encode(),headers={"Content-Type":"application/json"})
-              post.add_unredirected_header("X-Connector-Token",os.environ["CONNECTOR_TOKEN"])
-              with build_opener(NoRedirect).open(post,timeout=20) as res:
-                  if json.load(res).get("ok") is not True:
-                      raise SystemExit("Patch rejected")
-              projects=read()
-              check(projects)
-              if not any(str(p["group_id"])==key and p.get("notebook_id")==entry["id"] for p in projects):
-                  raise SystemExit("Readback mismatch")
-              print("Verified assignment",int(key))
-          projects=read()
-          check(projects)
-          if len({p.get("notebook_id") for p in projects if p.get("notebook_id")})!=36:
-              raise SystemExit("Incomplete binding")
-          for project in projects:
-              if not project.get("notebook_id"):
-                  print("REQUEST",int(project.get("group_id") or 0), "pending",project.get("notebook_pending") is True,
-                        "queued",str(project.get("group_id")) in map(str,cfg.get("digest_pending_queue") or []),
-                        "name_hash", hashlib.sha256(project.get("notebook_name","").strip().casefold().encode()).hexdigest())
-          crm = cfg.get("include", {}).get("crm") or {}
-          rows = [(int(p.get("group_id") or 0), p.get("notebook_id") or "", bool((p.get("notebook_name") or "").strip())) for p in projects]
-          counts = collections.Counter(n for g,n,t in rows if n)
-          groups = collections.Counter(g for g,n,t in rows)
-          print("MAPPING", len(rows), "crm", bool(crm.get("enabled")), "crm_id", bool(crm.get("notebook_id")), "queue", len(cfg.get("digest_pending_queue") or []))
-          for g,n,t in rows:
-              if not g or not n or counts[n]>1 or groups[g]>1:
-                  print("UNBOUND", g, "empty", not n, "named", t, "repeated_target", counts[n]>1, "repeated_group", groups[g]>1)
-          print("BOUND_HASH",hashlib.sha256(json.dumps(sorted((g,n) for g,n,t in rows if n)).encode()).hexdigest())
-          PY
+          mkdir -p out
+          python() {
+            if [[ "$GID" == 1 ]]; then return 1; fi
+            jq -n --arg id "$GID" '{digests:[{group_id:$id,markdown:"digest"}],overviews:[{group_id:$id,markdown:"overview"}]}' > out/digest_payload.json
+          }
+          node() { [[ "$GID" != 2 ]]; }
+          curl() {
+            echo "$GID" >> calls
+            if [[ "$GID" == 3 ]]; then return 22; fi
+            echo '{"ok":true}'
+          }
+          set +e
+          (
+            set -euo pipefail
+            failed=0
+            for GID in $QUEUE_IDS; do
+              echo "→ дренаж дайджеста для group_id=$GID"
+              if python connector.py \
+                  --config-url https://anitconf.ru/ntlm/api/config.php \
+                  --status-url https://anitconf.ru/ntlm/api/status.php \
+                  --nlm-session-url https://anitconf.ru/ntlm/api/nlm_session.php \
+                  --connector-token "$CONNECTOR_TOKEN" \
+                  --digest --group "$GID" \
+                && jq -e --arg gid "$GID" 'def valid: length == 1 and (.[0].group_id | tostring) == $gid and (.[0].markdown | length) > 0; (.digests | valid) and (.overviews | valid)' out/digest_payload.json >/dev/null \
+                && node scripts/affine_digest_push.mjs \
+                && curl -fsS --max-time 30 -X POST \
+                  -H "X-Connector-Token: $CONNECTOR_TOKEN" -H "Content-Type: application/json" \
+                  --data "{\"patch\":{\"kind\":\"digest_queue_ack\",\"group_id\":$GID}}" \
+                  https://anitconf.ru/ntlm/api/config.php | jq -e '.ok == true' >/dev/null; then
+                echo "✅ group_id=$GID обработан, снятие подтверждено"
+              else
+                failed=1
+                echo "⚠️ group_id=$GID обработка или снятие с очереди не подтверждены"
+              fi
+            done
+            exit "$failed"
+          )
+          result=$?
+          set -e
+          [[ $result == 1 && "$(cat calls)" == $'3\n4' ]]
