@@ -1,12 +1,16 @@
 name: B24 read timing
 on: workflow_dispatch
-permissions: {}
+permissions:
+  contents: read
 jobs:
   timing:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: python -m pip install -q httpx==0.28.1
       - env:
           KEY: ${{ secrets.CONNECTOR_TOKEN }}
@@ -20,13 +24,19 @@ jobs:
               chat=next(i for p in cfg['projects'] for i in p.get('chats') or [])
           except Exception:
               sys.exit('Config unavailable')
-          with httpx.Client(timeout=15) as client:
-              for enc,n in [('identity',50),('gzip',50),('gzip',50),('gzip',10),('gzip',5)]:
+          from b24_client import B24Client
+          c=B24Client(cfg['webhook_url'])
+          for dialog in [f'chat{chat}', 'SG'+str(cfg['projects'][0]['group_id'])]:
+              cursor=None
+              for i in range(3):
+                  params={'DIALOG_ID':dialog,'LIMIT':50}
+                  if cursor: params['LAST_ID']=cursor
                   t=time.monotonic()
-                  try:
-                      r=client.post(url,json={'DIALOG_ID':f'chat{chat}','LIMIT':n},headers={'Accept-Encoding':enc})
-                      print('Timing',enc,n,r.status_code,len(r.content),len(r.json()['result']['messages']),round(time.monotonic()-t,2))
-                  except Exception as e:
-                      print('Timing',enc,n,type(e).__name__,round(time.monotonic()-t,2))
-                  time.sleep(.6)
+                  page=c.call('im.dialog.messages.get',params)['messages']
+                  print('Timing',i,len(page),round(time.monotonic()-t,2))
+                  if not page: break
+                  ids=[int(m['id']) for m in page]
+                  if cursor and max(ids)>=cursor: sys.exit('Repeated page')
+                  cursor=min(ids)
+                  if len(page)<50: break
           PY

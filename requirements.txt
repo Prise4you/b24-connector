@@ -2,3 +2,4 @@ notebooklm-py
 playwright
 python-docx
 openpyxl
+httpx>=0.27,<1

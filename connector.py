@@ -657,26 +657,23 @@ def extract_comments_bulk(c: B24Client, task_ids: list) -> dict:
     total = sum(len(v) for v in result.values())
     print(f"    Комментариев всего: {total}" +
           (f" (пропущено чанков: {failed_chunks})" if failed_chunks else ""))
+    if failed_chunks:
+        raise B24Error("incomplete task comments")
     return result
 
 def extract_group_chat(c: B24Client, group_id: int) -> tuple:
     try:
         dialog = c.call("im.dialog.get", {"DIALOG_ID": f"SG{group_id}"})
     except B24Error as e:
+        if "timeout" in str(e).lower() or "HTTP Error" in str(e):
+            raise
         print(f"    Чат недоступен: {e}")
         return None, []
     if not dialog:
         return None, []
 
     print(f"  Загружаю сообщения чата (dialog {dialog.get('id')})...")
-    messages = []
-    try:
-        for msg in c.call_list("im.dialog.messages.get", {
-            "DIALOG_ID": f"SG{group_id}", "LIMIT": 50
-        }, result_key="messages"):
-            messages.append(msg)
-    except B24Error as e:
-        print(f"    Ошибка сообщений: {e}")
+    messages = _dialog_history(c, f"SG{group_id}")
     print(f"    Сообщений: {len(messages)}")
     return dialog, messages
 
@@ -1408,38 +1405,37 @@ def build_crm_timeline_doc(comments: list, activities: list) -> str:
 
 def _get_chat_messages(c: B24Client, chat_id) -> list:
     """Загрузить все сообщения чата по CHAT_ID с пагинацией."""
+    return _dialog_history(c, f"chat{chat_id}")
+
+
+def _dialog_history(c, dialog):
     messages = []
-    last_id = None
+    cursor = None
+    deadline = time.monotonic() + 900
     while True:
-        params = {"DIALOG_ID": f"chat{chat_id}", "LIMIT": 50}
-        if last_id:
-            params["LAST_ID"] = last_id
+        if time.monotonic() >= deadline:
+            raise B24Error("chat history timeout")
+        params = {"DIALOG_ID": dialog, "LIMIT": 50}
+        if cursor is not None:
+            params["LAST_ID"] = cursor
+        raw = c.call("im.dialog.messages.get", params)
+        page = raw.get("messages") if isinstance(raw, dict) else raw
+        if isinstance(page, dict):
+            page = list(page.values())
+        if not isinstance(page, list):
+            raise B24Error("invalid chat page")
+        if not page:
+            return messages
         try:
-            raw = c.call("im.dialog.messages.get", params)
-        except B24Error:
-            break
-        if not raw:
-            break
-        if isinstance(raw, dict):
-            batch = raw.get("messages", [])
-            if isinstance(batch, dict):
-                batch = list(batch.values())
-        elif isinstance(raw, list):
-            batch = raw
-        else:
-            break
-        if not batch:
-            break
-        messages.extend(batch)
-        # Если пришло меньше лимита — достигли конца
-        if len(batch) < 50:
-            break
-        # Берём минимальный ID для следующей страницы (сообщения идут от новых к старым)
-        ids = [m.get("id") or m.get("ID") for m in batch if m.get("id") or m.get("ID")]
-        if not ids:
-            break
-        last_id = min(int(i) for i in ids)
-    return messages
+            ids = [int(m.get("id") or m.get("ID")) for m in page]
+        except (TypeError, ValueError, AttributeError):
+            raise B24Error("invalid message ID") from None
+        if min(ids) <= 0 or (cursor is not None and max(ids) >= cursor):
+            raise B24Error("chat cursor did not advance")
+        cursor = min(ids)
+        messages.extend(page)
+        if len(page) < 50 and not (isinstance(raw, dict) and raw.get("hasNextPage")):
+            return messages
 
 
 def build_specific_chat_doc(messages: list, chat_id: int, group_name: str) -> str:
@@ -1967,14 +1963,13 @@ def main():
             _seen = set(str(x) for x in _raw_chats)
             for chat_id in _raw_chats + [x for x in _ol_ids if x not in _seen]:
                 print(f"\n→ Чат {chat_id}")
-                try:
-                    messages = _get_chat_messages(c, chat_id)
-                    print(f"    Сообщений: {len(messages)}")
-                    if messages:
-                        docs[f"chat_{chat_id}.md"] = build_specific_chat_doc(messages, chat_id, group_name)
-                        chat_messages_for_audio.extend(messages)
-                except B24Error as e:
-                    print(f"  ❌ Ошибка чата {chat_id}: {e}")
+                messages = _get_chat_messages(c, chat_id)
+                print(f"    Сообщений: {len(messages)}")
+                if messages:
+                    docs[f"chat_{chat_id}.md"] = build_specific_chat_doc(messages, chat_id, group_name)
+                    chat_messages_for_audio.extend(messages)
+
+
 
             # ── Per-project CRM (точечно по ID компаний) ──────────────────────────
             # Новый формат: src["crm"] = {company_ids, contacts, deals, smart}.

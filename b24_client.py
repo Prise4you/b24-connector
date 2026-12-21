@@ -1,11 +1,9 @@
 """
 Тонкий клиент Bitrix24 REST поверх входящего вебхука.
-Только чтение для коннектора знаний. Без внешних зависимостей (urllib).
+Только чтение для коннектора знаний. Повторное использование соединений (httpx).
 """
-import json
 import time
-import urllib.request
-import urllib.error
+import httpx
 import urllib.parse
 from typing import Any, Iterator, Optional
 
@@ -21,34 +19,40 @@ class B24Client:
         self.pause = pause          # антифлуд: B24 ~2 запроса/сек
         self.timeout = timeout
 
-    def call(self, method: str, params: Optional[dict] = None) -> Any:
-        """Один вызов метода REST. Возвращает поле result."""
-        url = self.base + method + ".json"
-        data = json.dumps(params or {}).encode("utf-8")
-        req = urllib.request.Request(
-            url, data=data, headers={"Content-Type": "application/json"}
-        )
-        for attempt in range(4):
-            try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
+        self.client = httpx.Client(headers={"Accept-Encoding": "gzip"},
+                                   limits=httpx.Limits(keepalive_expiry=30))
+
+    def _page(self, method, params):
+        # Only retry reads. Never include a webhook URL or response body in errors.
+        deadline = time.monotonic() + min(self.timeout, 90)
+        reason = "timeout"
+        for attempt in range(3):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 break
-            except urllib.error.HTTPError as e:
-                body = e.read().decode("utf-8", "replace")
-                # 503 QUERY_LIMIT_EXCEEDED — притормозить и повторить
-                if e.code == 503 and attempt < 3:
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                raise B24Error(f"{method}: HTTP {e.code} {body}") from e
-            except (urllib.error.URLError, OSError) as e:
-                if attempt < 3:
-                    time.sleep(1.0 * (attempt + 1))
-                    continue
-                raise B24Error(f"{method}: {e}") from e
-        if "error" in payload:
-            raise B24Error(f"{method}: {payload.get('error')} {payload.get('error_description')}")
-        time.sleep(self.pause)
-        return payload.get("result")
+            try:
+                response = self.client.post(self.base + method + ".json", json=params,
+                                            timeout=min(remaining, 25))
+                if response.status_code not in (429, 500, 502, 503, 504):
+                    response.raise_for_status()
+                    payload = response.json()
+                    if not isinstance(payload, dict) or "error" in payload or "result" not in payload:
+                        code = payload.get("error") if isinstance(payload, dict) else None
+                        raise B24Error(f"{method}: {code or 'invalid response'}")
+                    time.sleep(self.pause)
+                    return payload
+                reason = f"HTTP Error {response.status_code}"
+            except httpx.HTTPStatusError as exc:
+                raise B24Error(f"{method}: HTTP {exc.response.status_code}") from None
+            except (httpx.TransportError, ValueError, httpx.DecodingError) as exc:
+                reason = type(exc).__name__
+            print(f"B24 {method} attempt {attempt+1}: {reason}")
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+        raise B24Error(f"{method}: {reason}")
+
+    def call(self, method: str, params: Optional[dict] = None) -> Any:
+        return self._page(method, params or {})["result"]
 
     def batch(self, commands: dict, halt: int = 0) -> dict:
         """
@@ -94,33 +98,7 @@ class B24Client:
         start = 0
         while True:
             params["start"] = start
-            url = self.base + method + ".json"
-            data = json.dumps(params).encode("utf-8")
-            req = urllib.request.Request(
-                url, data=data, headers={"Content-Type": "application/json"}
-            )
-            payload = None
-            for attempt in range(4):
-                try:
-                    with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                        payload = json.loads(resp.read().decode("utf-8"))
-                    break
-                except urllib.error.HTTPError as e:
-                    body = e.read().decode("utf-8", "replace")
-                    if e.code == 503 and attempt < 3:
-                        time.sleep(1.5 * (attempt + 1))
-                        continue
-                    raise B24Error(f"{method}: HTTP {e.code} {body}") from e
-                except (urllib.error.URLError, OSError) as e:
-                    if attempt < 3:
-                        time.sleep(1.0 * (attempt + 1))
-                        continue
-                    raise B24Error(f"{method}: {e}") from e
-            if payload is None:
-                break
-            if "error" in payload:
-                raise B24Error(f"{method}: {payload.get('error')} {payload.get('error_description')}")
-
+            payload = self._page(method, params)
             result = payload.get("result")
             items = result[result_key] if result_key and isinstance(result, dict) else result
             if not items:
@@ -131,8 +109,9 @@ class B24Client:
             nxt = payload.get("next")
             if nxt is None:
                 break
+            if int(nxt) <= int(start):
+                raise B24Error(f"{method}: repeated page")
             start = nxt
-            time.sleep(self.pause)
 
 
 if __name__ == "__main__":
