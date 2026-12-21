@@ -1,0 +1,34 @@
+name: AFFiNE read-only identity check
+on: workflow_dispatch
+permissions: {}
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - env:
+          TOKEN: ${{ secrets.AFFINE_API_TOKEN }}
+        run: |
+          python - <<'PY'
+          import http.client, json, os
+          token = os.environ["TOKEN"]
+          assert token and token.isascii() and token.isprintable()
+          for auth in (False, True):
+              for field in ("currentUser { id }", "workspaces { id }"):
+                  headers = {"Content-Type": "application/json"}
+                  if auth:
+                      headers["Authorization"] = "Bearer " + token
+                  c = http.client.HTTPSConnection("know.anitconf.ru", timeout=15)
+                  c.request("POST", "/graphql", json.dumps({"query":"query { "+field+" }"}), headers)
+                  r = c.getresponse()
+                  raw = r.read()
+                  try:
+                      body = json.loads(raw)
+                  except ValueError:
+                      print(auth, field, r.status, "non-JSON")
+                      continue
+                  data = (body.get("data") or {}).get(field.split()[0])
+                  err = str(body.get("errors","")).lower()
+                  print(auth, field, r.status, "present", bool(data), "workspace", "87ff733f-41dd-4559-95ed-15989bcc772b" in str(data), "errors", [k for k in ("sign in","unauthenticated","forbidden","cannot query","invalid token","expired","permission") if k in err])
+          PY
