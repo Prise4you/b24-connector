@@ -1,0 +1,32 @@
+name: B24 read timing
+on: workflow_dispatch
+permissions: {}
+jobs:
+  timing:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install -q httpx==0.28.1
+      - env:
+          KEY: ${{ secrets.CONNECTOR_TOKEN }}
+        run: |
+          python - <<'PY'
+          import httpx, os, time, sys
+          try:
+              cfg=httpx.get('https://anitconf.ru/ntlm/api/config.php?raw=1',headers={'X-Connector-Token':os.environ['KEY']},timeout=20).json()
+              url=cfg['webhook_url'].rstrip('/')+'/im.dialog.messages.get.json'
+              assert url.startswith('https://anit.bitrix24.ru/rest/')
+              chat=next(i for p in cfg['projects'] for i in p.get('chats') or [])
+          except Exception:
+              sys.exit('Config unavailable')
+          with httpx.Client(timeout=15) as client:
+              for enc,n in [('identity',50),('gzip',50),('gzip',50),('gzip',10),('gzip',5)]:
+                  t=time.monotonic()
+                  try:
+                      r=client.post(url,json={'DIALOG_ID':f'chat{chat}','LIMIT':n},headers={'Accept-Encoding':enc})
+                      print('Timing',enc,n,r.status_code,len(r.content),len(r.json()['result']['messages']),round(time.monotonic()-t,2))
+                  except Exception as e:
+                      print('Timing',enc,n,type(e).__name__,round(time.monotonic()-t,2))
+                  time.sleep(.6)
+          PY
