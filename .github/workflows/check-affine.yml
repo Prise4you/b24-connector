@@ -10,7 +10,7 @@ jobs:
     steps:
       - env:
           EMAIL: ${{ secrets.AFFINE_EMAIL }}
-          PASSWORD: ${{ secrets.AFFINE_PASSWORD }}
+          PASSWORD: ${{ secrets.AFFINE_SERVICE_PASSWORD }}
         run: |
           python - <<'PY'
           import http.client, json, os
