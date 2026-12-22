@@ -4,31 +4,33 @@ permissions: {}
 jobs:
   check:
     if: github.ref == 'refs/heads/main'
+    environment: b24-nlm-service-pilot
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - env:
-          TOKEN: ${{ secrets.AFFINE_API_TOKEN }}
+          EMAIL: ${{ secrets.AFFINE_EMAIL }}
+          PASSWORD: ${{ secrets.AFFINE_PASSWORD }}
         run: |
           python - <<'PY'
           import http.client, json, os
-          token = os.environ["TOKEN"]
-          assert token and token.isascii() and token.isprintable()
-          for auth in (False, True):
-              for field in ("currentUser { id }", "workspaces { id }"):
-                  headers = {"Content-Type": "application/json"}
-                  if auth:
-                      headers["Authorization"] = "Bearer " + token
-                  c = http.client.HTTPSConnection("know.anitconf.ru", timeout=15)
-                  c.request("POST", "/graphql", json.dumps({"query":"query { "+field+" }"}), headers)
-                  r = c.getresponse()
-                  raw = r.read()
-                  try:
-                      body = json.loads(raw)
-                  except ValueError:
-                      print(auth, field, r.status, "non-JSON")
-                      continue
-                  data = (body.get("data") or {}).get(field.split()[0])
-                  err = str(body.get("errors","")).lower()
-                  print(auth, field, r.status, "present", bool(data), "workspace", "87ff733f-41dd-4559-95ed-15989bcc772b" in str(data), "errors", [k for k in ("sign in","unauthenticated","forbidden","cannot query","invalid token","expired","permission") if k in err])
+          from http.cookies import SimpleCookie
+          headers = {"Content-Type":"application/json","x-affine-version":"0.27.0"}
+          def call(path, body):
+              c = http.client.HTTPSConnection("know.anitconf.ru", timeout=15)
+              c.request("POST", path, json.dumps(body), headers)
+              r = c.getresponse()
+              print(path, r.status)
+              cookies = SimpleCookie()
+              for key,value in r.getheaders():
+                  if key.lower()=="set-cookie": cookies.load(value)
+              if cookies: headers["Cookie"]="; ".join(k+"="+v.value for k,v in cookies.items())
+              if r.status >= 300: raise SystemExit(1)
+              return json.loads(r.read())
+          call("/api/auth/sign-in",dict(email=os.environ["EMAIL"],password=os.environ["PASSWORD"]))
+          data=call("/graphql",dict(query="{currentUser {email} workspaces {id}}")).get("data") or {}
+          ok=(data.get("currentUser") or {}).get("email")==os.environ["EMAIL"]
+          member=any(w["id"]=="f4224440-719a-4a13-8479-76ca09ceadeb" for w in data.get("workspaces") or [])
+          print("identity",ok,"membership",member)
+          raise SystemExit(0 if ok and member else 1)
           PY
