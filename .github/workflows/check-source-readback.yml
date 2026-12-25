@@ -1,0 +1,35 @@
+name: Read-only pilot source verification
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    environment: b24-nlm-service-pilot
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    concurrency:
+      group: nlm-session
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'notebooklm-py==0.8.6' 'httpx==0.28.1'
+      - name: Confirm existing service identity
+        env:
+          NLM_AUTH_MODE: ${{ vars.NLM_AUTH_MODE }}
+          NLM_MASTER_TOKEN: ${{ secrets.NOTEBOOKLM_MASTER_TOKEN_JSON }}
+          EXPECTED_ACCOUNT_EMAIL: ${{ secrets.EXPECTED_ACCOUNT_EMAIL }}
+        run: |
+          test "$NLM_AUTH_MODE" = master
+          bash scripts/mint_session.sh
+      - name: Compare pilot task IDs in memory
+        env:
+          PILOT_NOTEBOOK_ID: ${{ secrets.PILOT_NOTEBOOK_ID }}
+          CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
+        run: python scripts/check_source_readback.py
