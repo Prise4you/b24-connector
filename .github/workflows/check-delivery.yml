@@ -1,0 +1,49 @@
+name: Read-only delivery diagnostics
+on:
+  workflow_dispatch:
+    inputs:
+      group:
+        type: string
+        required: true
+      digest:
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.ref == 'refs/heads/main'
+    environment: b24-nlm-service-pilot
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install same client as delivery
+        run: |
+          npm install --ignore-scripts --prefix scripts affine-mcp-server@2.5.0
+      - name: Verify aggregate binding and queue state
+        id: bindings
+        continue-on-error: true
+        env:
+          CHECK_GROUP: ${{ inputs.group }}
+          CHECK_DIGEST: ${{ inputs.digest }}
+          CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
+        run: |
+          export CONFIG_ENDPOINT=$(python -c 'import re; print(re.search(r"https://[^\s\x22]+/api/config.php\?raw=1",open(".github/workflows/sync.yml").read())[0])')
+          python scripts/check_queue.py
+      - name: Read identity, permissions and folder
+        env:
+          AFFINE_API_TOKEN: ${{ secrets.AFFINE_API_TOKEN }}
+          AFFINE_EMAIL: ${{ secrets.AFFINE_EMAIL }}
+          AFFINE_SERVICE_PASSWORD: ${{ secrets.AFFINE_SERVICE_PASSWORD }}
+        run: |
+          export AFFINE_BASE_URL=$(awk '/AFFINE_BASE_URL: https:/{print $2;exit}' .github/workflows/sync.yml)
+          PATH="$PWD/scripts/node_modules/.bin:$PATH" node scripts/affine_probe.mjs
+      - name: Require independent configuration check
+        if: "!cancelled() && steps.bindings.outcome != 'success'"
+        run: exit 1
