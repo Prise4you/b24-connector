@@ -15,6 +15,12 @@ from scripts import notify_sync_failure as alerts
 
 
 class TargetTests(unittest.TestCase):
+    def test_upload_503_requests_deferred_recovery(self):
+        msg = "CLI error (1): Error: this write could not be confirmed (Google returned HTTP 503 while uploading 'sample.md'; retry later.)"
+        self.assertTrue(health.temporary_error(RuntimeError(msg)))
+        self.assertFalse(health.temporary_error(msg.replace("503", "403")))
+        self.assertFalse(health.temporary_error(msg.replace("retry later.", "check first.")))
+
     def test_production_partial_continues_after_blank_binding(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             nb = str(uuid4())

@@ -64,5 +64,6 @@ def report(reason):
 def temporary_error(exc):
     return bool(re.search(
         r"timed out|timeout|connection (reset|aborted)|temporary failure|"
+        r"Google returned HTTP 503 while uploading [^\r\n]+; retry later\.|"
         r"HTTP Error (?:429|50[0234])\b|remote end closed|temporarily unavailable",
         str(exc), re.I))
