@@ -1640,6 +1640,15 @@ def main():
         old_nb = cfg.get("targets", {}).get("notebooklm", {}).get("notebook_id", "")
         projects = [{"group_id": int(cfg["group_id"]), "notebook_id": old_nb}]
 
+    shadow_groups = set()
+    if nlm_auth_mode == "master" and not args.ask and not args.dry_run:
+        active = health.active_projects(projects)
+        kept = {id(row) for row in active}
+        shadow_groups = {health.group_id(row) for row in projects if id(row) not in kept}
+        for gid in sorted(shadow_groups):
+            print(f"Ignored empty duplicate binding for group {gid}")
+        projects = active
+
     pilot_notebook_id = os.environ.get("NLM_PILOT_NOTEBOOK_ID", "")
     if os.environ.get("NLM_PILOT_REQUIRED") == "1" and not pilot_notebook_id:
         raise RuntimeError("Не задан ID пилотного блокнота")
@@ -2034,7 +2043,9 @@ def main():
                         proj_dir, nb_id, nb_title, list(redacted.keys()),
                         dedupe_mode=dedupe_mode)
                     if new_id and new_id != nb_id:
-                        cfg["projects"][idx]["notebook_id"] = new_id
+                        if group_id in shadow_groups:
+                            raise RuntimeError("Refusing to replace a duplicated group binding")
+                        proj["notebook_id"] = new_id
                         if args.config_url and connector_token:
                             try:
                                 push_notebook_id_patch(args.config_url, connector_token,

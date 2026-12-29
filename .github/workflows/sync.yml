@@ -265,8 +265,9 @@ jobs:
           NLM_AUTH_MODE: ${{ vars.NLM_AUTH_MODE || 'legacy' }}
           CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
           AFFINE_BASE_URL: https://know.anitconf.ru
-          AFFINE_WORKSPACE_ID: 87ff733f-41dd-4559-95ed-15989bcc772b
-          AFFINE_API_TOKEN: ${{ secrets.AFFINE_API_TOKEN }}
+          AFFINE_WORKSPACE_ID: f4224440-719a-4a13-8479-76ca09ceadeb
+          AFFINE_EMAIL: ${{ secrets.AFFINE_EMAIL }}
+          AFFINE_SERVICE_PASSWORD: ${{ secrets.AFFINE_SERVICE_PASSWORD }}
           QUEUE_IDS: ${{ steps.check_queue.outputs.ids }}
         run: |
           set -euo pipefail
@@ -342,7 +343,7 @@ jobs:
   # AFFiNE. Два независимых шага: connector.py --digest спрашивает
   # NotebookLM и пишет connector/out/digest_payload.json; отдельный
   # Node-скрипт читает этот файл и пушит markdown в AFFiNE через
-  # affine-mcp-server (HTTP-транспорт) — connector.py ничего не знает про
+  # affine-mcp-server (stdio) — connector.py ничего не знает про
   # AFFiNE/Node. Та же concurrency-группа (job-level, см. sync выше) — не
   # пересекается по сессии NotebookLM с sync/full_inventory.
   digest:
@@ -442,8 +443,9 @@ jobs:
         if: ${{ success() || failure() }}
         env:
           AFFINE_BASE_URL: https://know.anitconf.ru
-          AFFINE_WORKSPACE_ID: 87ff733f-41dd-4559-95ed-15989bcc772b
-          AFFINE_API_TOKEN: ${{ secrets.AFFINE_API_TOKEN }}
+          AFFINE_WORKSPACE_ID: f4224440-719a-4a13-8479-76ca09ceadeb
+          AFFINE_EMAIL: ${{ secrets.AFFINE_EMAIL }}
+          AFFINE_SERVICE_PASSWORD: ${{ secrets.AFFINE_SERVICE_PASSWORD }}
         run: node scripts/affine_digest_push.mjs
 
   # Интерактивный ask-запрос из вкладки проекта в Б24 (SONET_GROUP_DETAIL_TAB) —

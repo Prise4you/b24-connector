@@ -81,8 +81,8 @@ async function main() {
     try { route = JSON.parse(read(file)); } finally { unlinkSync(file); }
   }
   let ready = false;
-  for (const [label, mode, id] of [['delivery','delivery',ids[0]],['service-current','service',ids[0]],
-                                  ['service-candidate','service',candidate]]) {
+  if (ids[0] !== candidate) throw Error('workspace mismatch');
+  for (const [label, mode, id] of [['delivery','service',ids[0]]]) {
     const client = new Client({name:'delivery-check',version:'1'});
     let stage = 'startup';
     try {

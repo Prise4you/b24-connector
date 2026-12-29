@@ -18,6 +18,17 @@ def target_id(row):
         return ""
 
 
+def active_projects(projects):
+    """Ignore blank shadows only when the sole binding is canonical."""
+    populated = Counter(group_id(p) for p in projects
+                        if p.get("notebook_id") not in (None, ""))
+    usable = {group_id(p) for p in projects if group_id(p)
+              and target_id(p) and target_id(p) == p.get("notebook_id")
+              and populated[group_id(p)] == 1}
+    return [p for p in projects if group_id(p) not in usable
+            or p.get("notebook_id") not in (None, "")]
+
+
 def validate_targets(projects, crm, visible, probe):
     """Quarantine both sides of any collision, even for a scoped run."""
     targets = list(projects)

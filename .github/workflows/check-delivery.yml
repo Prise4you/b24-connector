@@ -38,7 +38,6 @@ jobs:
           python scripts/check_queue.py
       - name: Read identity, permissions and folder
         env:
-          AFFINE_API_TOKEN: ${{ secrets.AFFINE_API_TOKEN }}
           AFFINE_EMAIL: ${{ secrets.AFFINE_EMAIL }}
           AFFINE_SERVICE_PASSWORD: ${{ secrets.AFFINE_SERVICE_PASSWORD }}
         run: |
