@@ -41,6 +41,14 @@ def missing(rows):
     return [r for r in rows if r["gid"] in ids]
 
 
+def deliver():
+    result = subprocess.run(["node", "scripts/affine_digest_push.mjs", "--missing-only"],
+                            stdout=subprocess.DEVNULL)
+    if result.returncode:
+        print("Delivery unconfirmed; checking remaining projects", flush=True)
+    return result.returncode == 0
+
+
 def main():
     token = os.environ["CONNECTOR_TOKEN"]
     month = (datetime.now(timezone.utc).replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
@@ -64,8 +72,7 @@ def main():
                 raise ValueError("Route changed")
         if data["digests"][0]["month"] != month:
             raise ValueError("Period changed")
-        subprocess.run(["node","scripts/affine_digest_push.mjs","--missing-only"],
-                       stdout=subprocess.DEVNULL, check=True)
+        deliver()
     left = missing(rows)
     print("Remaining", len(left), "blocked", blocked)
     if left or blocked:

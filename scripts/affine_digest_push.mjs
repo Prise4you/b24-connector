@@ -144,6 +144,7 @@ async function main() {
 
     for (const [groupId, p] of byProject) {
       const title = p.notebook_name;
+      let stage = "folders";
       console.log("Delivering project");
       try {
         const catName = p.project_type === "internal" ? "Внутренние проекты" : "Клиентские проекты";
@@ -151,15 +152,18 @@ async function main() {
         const projFolder = await findOrCreateFolder(title, catFolder.id);
 
         if (p.overview) {
+          stage = "overview search";
           const existingId = await findDocInFolder("Обзор", projFolder.id);
           if (existingId) {
             console.log(`  · [Обзор] уже существует (docId=${existingId}) — не перезаписываю`);
           } else {
+            stage = "create";
             const created = await client.callTool({
               name: "create_doc_from_markdown",
               arguments: { title: "Обзор", markdown: p.overview.markdown },
             });
             const docId = jsonOf(created).docId;
+            stage = "link";
             await linkDoc(projFolder.id, docId);
             console.log(`  ✅ [Обзор] создан (docId=${docId})`);
           }
@@ -168,6 +172,7 @@ async function main() {
         if (p.digest) {
           const journalFolder = await findOrCreateFolder("Журнал", projFolder.id);
           const period = p.digest.period_ru;
+          stage = "month search";
           const existingId = await findDocInFolder(period, journalFolder.id);
           if (existingId && process.argv[2] === "--missing-only") continue;
           if (existingId) {
@@ -177,17 +182,19 @@ async function main() {
             }));
             console.log(`  ✅ [${period}] обновлён (docId=${existingId})`);
           } else {
+            stage = "create";
             const created = await client.callTool({
               name: "create_doc_from_markdown",
               arguments: { title: period, markdown: p.digest.markdown },
             });
             const docId = jsonOf(created).docId;
+            stage = "link";
             await linkDoc(journalFolder.id, docId);
             console.log(`  ✅ [${period}] создан (docId=${docId})`);
           }
         }
       } catch (e) {
-        console.error("AFFiNE project delivery failed");
+        console.error("AFFiNE project delivery failed", stage);
         exitCode = 1;
       }
     }

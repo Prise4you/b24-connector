@@ -9,3 +9,12 @@ class ReconciliationTest(unittest.TestCase):
         self.assertEqual(([r["gid"] for r in rows],blocked),([1],0))
         cfg["projects"].append(dict(p,group_id=3,notebook_id="22345678-1234-1234-1234-123456789abc"))
         self.assertEqual(routes(cfg,"2026-11"),([],2))
+
+class DeliveryFailureTest(unittest.TestCase):
+    def test_failure_does_not_abort_batch(self):
+        from unittest.mock import patch, Mock
+        from scripts.reconcile_digest import deliver
+        with patch("scripts.reconcile_digest.subprocess.run", side_effect=[Mock(returncode=1),Mock(returncode=0)]) as run:
+            self.assertEqual([deliver(),deliver()], [False,True])
+            self.assertEqual(run.call_count,2)
+            self.assertIn("--missing-only",run.call_args.args[0])
