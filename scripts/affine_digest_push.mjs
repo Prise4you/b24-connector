@@ -34,8 +34,9 @@ async function main() {
   const payload = JSON.parse(raw);
   const digests = Array.isArray(payload) ? payload : (payload.digests ?? []); // на всякий случай — совместимость со старым форматом (плоский массив)
   const overviews = Array.isArray(payload) ? [] : (payload.overviews ?? []);
+  const inventory = process.argv[2] === "--inventory";
   const setup = process.argv[2] === "--prepare-root";
-  if (!setup && digests.length === 0 && overviews.length === 0) {
+  if (!inventory && !setup && digests.length === 0 && overviews.length === 0) {
     console.log("Нет дайджестов/обзоров для пуша (пустой digest_payload.json) — выхожу.");
     return;
   }
@@ -59,7 +60,7 @@ async function main() {
     let nodes = await tree();
     const roots = () => nodes.filter(n => n.type === "folder" &&
       n.data?.trim().toLowerCase() === ROOT_FOLDER_NAME.toLowerCase());
-    if (!roots().length && state.rootMatches === 0) {
+    if (!inventory && !roots().length && state.rootMatches === 0) {
       await call("create_folder",{workspaceId,name:ROOT_FOLDER_NAME});
       nodes = await tree();
     }
@@ -67,11 +68,34 @@ async function main() {
     if (roots().length !== 1 || !root.id || root.parentId !== null || root.data !== ROOT_FOLDER_NAME)
       throw Error("Root not confirmed");
 
+    if (inventory) {
+      const {readFileSync} = await import("node:fs");
+      const routes = JSON.parse(readFileSync(0,"utf8"));
+      const cache = new Map();
+      const {checkRoute} = await import("./affine_probe.mjs");
+      const lookup = async (name,args) => {
+        if (!cache.has(args.title)) cache.set(args.title,await call(name,args));
+        return cache.get(args.title);
+      };
+      const missing = [];
+      for (const route of routes) {
+        try {
+          const result = await checkRoute(lookup,workspaceId,nodes,root.id,route);
+          if (Object.values(result).includes("review")) throw Error("review");
+          if (Object.values(result).includes("no_link_found")) missing.push(route.gid);
+        } catch(e) {
+          if (e.message !== "folder") throw e;
+          missing.push(route.gid);
+        }
+      }
+      console.log("MISSING_IDS="+JSON.stringify(missing));
+      return;
+    }
     if (setup) { console.log("ANIT root confirmed"); return; }
 
     async function findOrCreateFolder(name, parentId) {
-      const matches = nodes.filter((n) => n.type === "folder" && n.parentId === parentId && n.data === name);
-      if (matches.length > 1) throw Error("Ambiguous folder");
+      const matches = nodes.filter((n) => n.type === "folder" && n.parentId === parentId && n.data?.trim().toLowerCase() === name.toLowerCase());
+      if (matches.length > 1 || (matches.length && matches[0].data !== name)) throw Error("Ambiguous folder");
       if (matches.length) return matches[0];
       const node = jsonOf(await client.callTool({ name: "create_folder", arguments: { name, parentId } }));
       if (!node?.id) throw Error("Missing node ID");
@@ -145,6 +169,7 @@ async function main() {
           const journalFolder = await findOrCreateFolder("Журнал", projFolder.id);
           const period = p.digest.period_ru;
           const existingId = await findDocInFolder(period, journalFolder.id);
+          if (existingId && process.argv[2] === "--missing-only") continue;
           if (existingId) {
             textOf(await client.callTool({
               name: "replace_doc_with_markdown",

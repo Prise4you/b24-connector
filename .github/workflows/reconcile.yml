@@ -1,0 +1,75 @@
+name: Reconcile ANIT digest coverage
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  reconcile:
+    if: github.ref == 'refs/heads/main'
+    environment: b24-nlm-service-pilot
+    runs-on: ubuntu-latest
+    timeout-minutes: 220
+    concurrency:
+      group: nlm-session
+      queue: max
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Python dependencies
+        run: |
+          pip install -r requirements.txt 'notebooklm-py[headless]==0.8.6'
+          playwright install chromium --with-deps
+
+      # Версия зафиксирована сознательно: affine-mcp-server — неофициальный
+      # пакет поверх недокументированного протокола AFFiNE, бампать только
+      # после явного повторного теста.
+      - name: Install affine-mcp-server (pinned)
+        run: npm install -g affine-mcp-server@2.5.0
+
+      - name: Install Node deps for push script
+        working-directory: scripts
+        run: npm install
+
+      - name: Mint service session for missing projects
+        if: inputs.apply && vars.NLM_AUTH_MODE == 'master'
+        env:
+          NLM_MASTER_TOKEN: ${{ secrets.NOTEBOOKLM_MASTER_TOKEN_JSON }}
+          EXPECTED_ACCOUNT_EMAIL: ${{ secrets.EXPECTED_ACCOUNT_EMAIL }}
+        run: bash scripts/mint_session.sh
+      - name: Reconcile coverage
+        env:
+          NLM_BIN: notebooklm
+          NLM_AUTH_MODE: ${{ vars.NLM_AUTH_MODE }}
+          CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
+          AFFINE_BASE_URL: https://know.anitconf.ru
+          AFFINE_WORKSPACE_ID: f4224440-719a-4a13-8479-76ca09ceadeb
+          AFFINE_EMAIL: ${{ secrets.AFFINE_EMAIL }}
+          AFFINE_SERVICE_PASSWORD: ${{ secrets.AFFINE_SERVICE_PASSWORD }}
+          APPLY: ${{ inputs.apply }}
+        run: |
+          test "$NLM_AUTH_MODE" = master
+          if [ "$APPLY" = true ]; then
+            python -m scripts.reconcile_digest --apply
+          else
+            python -m scripts.reconcile_digest
+          fi
